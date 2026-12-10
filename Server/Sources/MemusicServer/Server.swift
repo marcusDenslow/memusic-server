@@ -109,6 +109,13 @@ public enum MemusicServer {
             return await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: await who(request).user)
         }
         api.get("jobs") { request, _ -> [Job] in await pipeline.jobs(for: await who(request).viewer) }
+        // Kill switches: data/flags.json, e.g. {"nav-autohide": false}, turns that change off in every paired app until
+        // the entry is removed. Read each time, so editing the file is enough.
+        api.get("flags") { _, _ -> FeatureFlags in
+            let file = config.data.appending(path: "flags.json")
+            let flags = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Bool].self, from: $0) }
+            return FeatureFlags(flags: flags ?? [:])
+        }
         api.post("imports") { request, context -> ImportStatus in
             let body = try await request.decode(as: ImportRequest.self, context: context)
             guard !body.tracks.isEmpty else { throw HTTPError(.badRequest, message: "That playlist is empty.") }
@@ -242,3 +249,8 @@ extension Job: @retroactive ResponseEncodable {}
 extension InboxItem: @retroactive ResponseEncodable {}
 extension ImportStatus: @retroactive ResponseEncodable {}
 extension CatalogAlbumDetail: @retroactive ResponseEncodable {}
+
+/// GET v1/flags: features the server owner switched off.
+struct FeatureFlags: Codable, Sendable, ResponseEncodable {
+    var flags: [String: Bool]
+}
