@@ -1,0 +1,61 @@
+import Foundation
+
+/// Extended M3U, written so other players read it too: paths relative to the file, an #EXTINF line per song, and the
+/// description in a comment line they'll ignore.
+///
+/// Track ids are paths relative to the library root (the app's Documents/), and every playlist meMusic writes lives
+/// one folder below it (Playlists/), so a line reads "../Music/Album/01 - Song.flac".
+public enum M3U {
+    public static let descriptionTag = "#MEMUSIC-DESCRIPTION:"
+
+    /// Writes the whole playlist. `root` is the folder the tracks' ids are relative to.
+    public static func write(_ tracks: [Track], description: String?, to file: URL, root: URL) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text(for: tracks, description: description, from: relativePath(of: file, in: root))
+            .write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// `fileRel` is the playlist's own path relative to Documents, e.g. "Playlists/Road Trip.m3u8".
+    public static func text(for tracks: [Track], description: String?, from fileRel: String) -> String {
+        let depth = fileRel.split(separator: "/").count - 1
+        let up = String(repeating: "../", count: depth)
+        var lines = ["#EXTM3U"]
+        if let description, !description.isEmpty {
+            lines.append(descriptionTag + description.replacingOccurrences(of: "\n", with: " "))
+        }
+        lines += entries(for: tracks, prefix: up)
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Two lines per song: #EXTINF, then the path. `prefix` climbs from the playlist's folder to Documents ("../").
+    public static func entries(for tracks: [Track], prefix: String) -> [String] {
+        tracks.flatMap { t in
+            ["#EXTINF:\(Int(t.duration.rounded())),\(t.artist.map { "\($0) - " } ?? "")\(t.title)", prefix + t.id]
+        }
+    }
+
+    /// An existing playlist's text (nil when there's no file yet) with `tracks` added, skipping any already in it:
+    /// at the top for Liked (newest first), at the end anywhere else. Everything already there is kept as it was,
+    /// so this is safe on a playlist written by another player.
+    public static func adding(_ tracks: [Track], to existing: String?, atTop: Bool, prefix: String = "../") -> String {
+        var lines = (existing ?? "#EXTM3U\n").split(whereSeparator: \.isNewline).map(String.init)
+        if lines.first != "#EXTM3U" { lines.insert("#EXTM3U", at: 0) }
+        let present = Set(lines.filter { !$0.hasPrefix("#") }.map { $0.replacingOccurrences(of: prefix, with: "") })
+        let fresh = entries(for: tracks.filter { !present.contains($0.id) }, prefix: prefix)
+        if atTop {
+            let header = lines.prefix { $0.hasPrefix("#EXTM3U") || $0.hasPrefix(descriptionTag) }.count
+            lines.insert(contentsOf: fresh, at: header)
+        } else {
+            lines += fresh
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// `url`'s path below `root` ("Playlists/Liked.m3u8"), symlinks resolved; just the file name when it isn't
+    /// under `root` at all.
+    public static func relativePath(of url: URL, in root: URL) -> String {
+        let rootPath = root.resolvingSymlinksInPath().path + "/"
+        let path = url.resolvingSymlinksInPath().path
+        return path.hasPrefix(rootPath) ? String(path.dropFirst(rootPath.count)) : url.lastPathComponent
+    }
+}

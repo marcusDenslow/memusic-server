@@ -1,0 +1,65 @@
+# meMusic Server and its sources. Run ./setup.sh once (it writes .env, including which sources to run), then:
+#   docker compose up -d --build
+# Sources that need a container of their own (soulseek → slskd) sit behind a profile, and setup.sh turns the
+# profile on in .env (COMPOSE_PROFILES) when you choose that source.
+name: memusic
+
+services:
+  memusic:
+    build:
+      context: ..
+      dockerfile: Server/Dockerfile
+    image: memusic-server:local
+    container_name: memusic
+    restart: unless-stopped
+    ports:
+      - "8484:8484" # the API the phone talks to: reachable on the LAN and over Tailscale
+    environment:
+      MEMUSIC_NAME: ${MEMUSIC_NAME:-meMusic Server}
+      MEMUSIC_URLS: ${MEMUSIC_URLS:-}
+      MEMUSIC_INCOMING: /music/incoming
+      MEMUSIC_REVIEW_CODE: ${MEMUSIC_REVIEW_CODE:-}
+      MEMUSIC_SPOTIFY_CLIENT_ID: ${MEMUSIC_SPOTIFY_CLIENT_ID:-}
+      # The library source: your own music, mounted read-only below. Empty = off.
+      MEMUSIC_LIBRARY_PATHS: ${MEMUSIC_LIBRARY_PATHS:-}
+      # The soulseek source: off unless setup.sh chose it.
+      SLSKD_URL: http://slskd:5030
+      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./data/config:/config # tokens, requests
+      - ./data/music:/music # incoming/, inbox/ (checked), library/ (delivered)
+      - ${LIBRARY_DIR:-./data/no-library}:/sources/library:ro
+    depends_on:
+      slskd:
+        condition: service_started
+        required: false # only there with the soulseek profile
+
+  slskd:
+    profiles: [soulseek]
+    image: slskd/slskd:0.26.2
+    container_name: memusic-slskd
+    restart: unless-stopped
+    # Every peer that answers a search is a connection, and one broad search can open ~1,000 at once. Some Docker
+    # setups pass containers a limit of 4096 open files; overlapping searches then hit it, and slskd crashes
+    # ("OutOfMemoryException" while starting a thread) or sticks in "Disconnecting".
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Its web UI and API stay inside this compose network: only memusic talks to it.
+    ports:
+      - "50300:50300" # Soulseek peers connecting in. Optional; forward it on the router for faster downloads.
+    environment:
+      SLSKD_SLSK_USERNAME: ${SOULSEEK_USERNAME:-}
+      SLSKD_SLSK_PASSWORD: ${SOULSEEK_PASSWORD:-}
+      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      SLSKD_DOWNLOADS_DIR: /music/incoming
+      SLSKD_INCOMPLETE_DIR: /app/incomplete
+      SLSKD_NO_HTTPS: "true"
+      SLSKD_REMOTE_CONFIGURATION: "false"
+      SLSKD_NO_VERSION_CHECK: "true"
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./data/slskd:/app
+      - ./data/music:/music

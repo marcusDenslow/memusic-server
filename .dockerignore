@@ -1,0 +1,9 @@
+# Only the server and the package it shares with the app go into the image's build context.
+*
+!Packages/MeMusicCore/Package.swift
+!Packages/MeMusicCore/Sources
+!Packages/MeMusicCore/Tests
+!Server/Package.swift
+!Server/Package.resolved
+!Server/Sources
+!Server/Tests
