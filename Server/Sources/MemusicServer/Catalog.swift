@@ -8,12 +8,15 @@ actor Catalog {
     private var files: [String: String] = [:]
     private var covers: [String: String] = [:]
     private var build: Date?
+    /// The top folders (MEMUSIC_LIBRARY_PATHS and music/library), as paths.
+    private let roots: Set<String>
 	
 	init(config: ServerConfig) {
 		var roots = config.libraryPaths
 		if !roots.contains(where: { $0.standardizedFileURL.path == config.library.standardizedFileURL.path }) {
 			roots.append(config.library)
 		}
+		self.roots = Set(roots.map { $0.standardizedFileURL.path })
 		index = LibrarySource(roots: roots, cache: config.data.appending(path: "catalog-index.json"))
 	}
 	
@@ -43,8 +46,8 @@ actor Catalog {
         if let build, build.timeIntervalSinceNow > -60 { return }
         var albums: [CatalogAlbum] = [], tracks: [String: [CatalogTrack]] = [:]
         var files: [String: String] = [:], covers: [String: String] = [:]
-        for album in await index.snapshot() {
-            let id = stableID("a", album.folder)
+        for folder in await index.snapshot() {
+            let id = stableID("a", folder.folder), album = Self.album(for: folder, roots: roots)
             tracks[id] = album.tracks.map { t in
                 let tid = stableID("t", t.path)
                 files[tid] = t.path
@@ -59,8 +62,24 @@ actor Catalog {
                                        seconds: album.tracks.reduce(0) { $0 + $1.seconds }, bytes: album.tracks.reduce(0) { $0 + $1.bytes },
                                        format: format, hasCover: image != nil))
         }
+        albums.sort { ($0.artist ?? "", $0.title) < ($1.artist ?? "", $1.title) }
         (self.albums, self.tracks, self.files, self.covers) = (albums, tracks, files, covers)
         build = .now
+    }
+
+    /// One entry per folder, as on disk. A real album folder (its songs agree on the album tag) keeps the name its
+    /// tags give it. A folder of loose songs (Songs/, Singles/, anything mixed) is named after the folder, since no
+    /// one album tag fits it. Songs straight in a top folder show as "Songs": in Docker that folder is a mount point
+    /// whose own name means nothing.
+    private static func album(for folder: LibrarySource.Album, roots: Set<String>) -> LibrarySource.Album {
+        let tags = Set(folder.tracks.compactMap { $0.album?.lowercased() })
+        let top = roots.contains(folder.folder)
+        guard tags.count > 1 || (top && tags.isEmpty) else { return folder }
+        var loose = folder
+        loose.title = top ? "Songs" : URL(fileURLWithPath: folder.folder).lastPathComponent
+        loose.artist = nil
+        loose.year = nil
+        return loose
     }
 
     /// cover.jpg, folder.png, front.jpg… else whatever image there is.
