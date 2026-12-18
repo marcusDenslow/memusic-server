@@ -51,7 +51,7 @@ enum InvitePage {
             <p>This invite works once. Don't pass it on.</p>
           </div>
           <p class="bad" id="bad" hidden>This invite link is incomplete. Ask for a new one.</p>
-          <p>Nothing happens when you tap the button? Install meMusic first, then open this page again.</p>
+          <p>Nothing happens when you tap the button? \(get(config)), then open this page again.</p>
         </main>
         <script>
           const urls = \(urls.replacingOccurrences(of: "<", with: "\\u003c"));
@@ -66,6 +66,12 @@ enum InvitePage {
         </body>
         </html>
         """
+    }
+
+    /// "Get meMusic" linking to the website (which has the App Store link) when the server knows it.
+    static func get(_ config: ServerConfig) -> String {
+        guard let site = config.siteURL else { return "Install meMusic from the App Store first" }
+        return "<a href=\"\(escape(site))\">Get meMusic</a> first"
     }
 
     static func escape(_ s: String) -> String {

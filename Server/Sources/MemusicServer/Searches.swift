@@ -49,6 +49,7 @@ public actor Searches {
                     alternates += (session.results[other.id]?.offers ?? []).filter {
                         $0.candidate.kind == offer.candidate.kind && comparable($0.candidate.title) == wanted
                             && abs($0.candidate.files - offer.candidate.files) <= 1 && !$0.candidate.flags.contains(.tooSmall)
+                            && ($0.candidate.bitrate == nil || offer.candidate.bitrate != nil) // lossless stays lossless
                     }
                 }
                 return (offer, source, Array(alternates.prefix(5)))

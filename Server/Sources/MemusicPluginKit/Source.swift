@@ -1,22 +1,24 @@
 import Foundation
 import MeMusicCore
 
-/// Where music can come from: the server's plugins. Searching and fetching are the source's business; everything
-/// after the files land (the check, retries, the cover, the inbox, delivery) is the same for every source.
+/// Where music can come from. Searching and fetching are the source's business; everything after the files land
+/// (the check, retries, the cover, the inbox, delivery) is the same for every source, and the server knows nothing
+/// about any source beyond this protocol.
 ///
-/// Built in: `LibrarySource` (a folder of music you already have). Separate modules: `SoulseekSource` (slskd).
-/// Writing another one (Navidrome, Lidarr, a Bandcamp collection…) means implementing this and registering it in
-/// `memusic`'s `Sources.fromEnvironment`.
+/// Built into the server: `LibrarySource` (a folder of music you already have). Everything else is a **plugin**: a
+/// program of its own, usually its own container, that implements this protocol and serves it over HTTP with
+/// `PluginHost`. The server reaches each plugin through `RemoteSource` (MEMUSIC_PLUGINS). A plugin only needs this
+/// module (MemusicPluginKit), never the server itself.
 public protocol Source: Sendable {
-    /// Stored with every request ("library", "soulseek"), so it must never change.
+    /// Stored with every request ("library", or a plugin's id), so it must never change.
     var id: String { get }
-    /// For logs and the command line: "Your library", "Soulseek".
+    /// For logs and the command line: "Your library".
     var name: String { get }
     /// Whether finished requests are archived into the server's own library folder after delivery. A source that
     /// copies from a library the user already has says no, so nothing is stored twice.
     var archivesDeliveries: Bool { get }
 
-    /// Usable right now? (Logged in, folder mounted…) For `GET /v1/info` and `memusic status`.
+    /// Usable right now? (Signed in, folder mounted…) For `GET /v1/info` and `memusic status`.
     func status() async -> SourceStatus
 
     /// Results for a query as they arrive: each element is this source's whole ranked list so far (albums first),
@@ -38,7 +40,7 @@ public protocol Source: Sendable {
 
 public struct SourceResults: Sendable {
     public var offers: [Offer]
-    /// How many answered (peers that responded, servers that replied…), for "N answered".
+    /// How many answered (places that replied), for "N answered".
     public var answered: Int
 
     public init(offers: [Offer], answered: Int) {
@@ -49,8 +51,8 @@ public struct SourceResults: Sendable {
 
 public typealias SourceStatus = ServerInfo.SourceState
 
-/// A result as the server keeps it: what the phone sees, plus whatever the source needs to fetch it later (which
-/// peer has it, which file in the library…), as JSON the source wrote itself. The payload never leaves the server.
+/// A result as the server keeps it: what the phone sees, plus whatever the source needs to fetch it later (which file
+/// in the library, an id at a service…), as JSON the source wrote itself. The payload never reaches the phone.
 public struct Offer: Codable, Sendable {
     public var candidate: Candidate
     public var payload: Data
@@ -70,24 +72,23 @@ public struct Offer: Codable, Sendable {
     }
 }
 
-public enum FetchEvent: Sendable {
+public enum FetchEvent: Codable, Sendable {
     /// A line in the request's story. `stage`: "ask", "queue", "download".
     case note(stage: String, text: String)
     case progress(fraction: Double, speed: Double?, eta: Double?, place: Int?)
     case files([Job.FileProgress])
+    /// One file is whole and in the request's folder, under this name. Lets a play-now request start on the first
+    /// track while the rest are still coming. Optional: files a source never reports are checked once the fetch is
+    /// done.
+    case landed(String)
 }
 
-/// Why a fetch gave up, in words for the request's story ("The sharer no longer has this file").
+/// Why a fetch gave up, in words for the request's story ("That copy is no longer there").
 public struct FetchFailure: LocalizedError, Sendable {
     public var reason: String
     public var errorDescription: String? { reason }
 
     public init(_ reason: String) { self.reason = reason }
-}
-
-/// Lowercase letters and digits only: for matching names written differently across sources.
-func comparable(_ s: String) -> String {
-    s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber }
 }
 
 /// Stable, and says nothing about what it was made from: FNV-1a, 64 bits.

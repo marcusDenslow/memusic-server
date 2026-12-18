@@ -4,11 +4,11 @@ This is the home server half of meMusic, a lossless music player I'm making for 
 
 It does two things.
 
-The first is getting music. You search from your phone, the server looks in the places you've set it up with, and it fetches what you pick. Right now that's a folder of music you already have, and optionally Soulseek through [slskd](https://github.com/slskd/slskd). Nothing reaches the phone before it's been checked. Every file gets decoded once to make sure an iPhone can actually play it, and lossless files get a look at their spectrum, because a FLAC that's secretly an MP3 has a very obvious cliff where the encoder chopped off the top end. Fakes get thrown out and the next best copy is tried instead. Whatever passes shows up on your phone by itself.
+The first is getting music. You search from your phone, the server looks in the places you've set it up with, and it fetches what you pick. Built in, that's a folder of music you already have; anything else is a plugin, a small program of its own in its own container that the server talks to over HTTP (Server/README.md, "Plugins"). Nothing reaches the phone before it's been checked. Every file gets decoded once to make sure an iPhone can actually play it, and lossless files get a look at their spectrum, because a FLAC that's secretly an MP3 has a very obvious cliff where the encoder chopped off the top end. Fakes get thrown out and the next best copy is tried instead. Give it a free AcoustID key and it also listens to each song and looks its sound up, so an album that isn't what its name says goes the same way. Whatever passes shows up on your phone by itself, and an album the phone only had as MP3 can be swapped for a lossless copy under the same songs.
 
 The second is newer: playing straight from the server. Everything it has shows up in the app, and songs come over as you play them instead of living on the phone. Useful once your library is bigger than your storage.
 
-The iPhone app itself isn't open source. What's here is the server, the Swift package both sides share (models, the FLAC reader, ranking, the lossless check) and the Soulseek plugin.
+The iPhone app itself isn't open source. What's here is the server, the Swift package both sides share (models, the FLAC reader, ranking, the lossless check) and the plugin kit for writing sources.
 
 ## Running it
 
@@ -29,9 +29,9 @@ You get a code and a link. Open the link on the phone or type the code into the 
 
 [Server/README.md](Server/README.md) is the long version: reaching it from outside, inviting friends, the command line, updating, and how the lossless check works.
 
-## About Soulseek
+## About sources
 
-Soulseek is a peer-to-peer network. What you download through it, and whether you share anything back, is up to you and on you. Downloading music you don't have the rights to is illegal in plenty of countries, Norway included. The folder source works fine on its own if you'd rather leave Soulseek out.
+What the server fetches, and from where, is up to whoever runs it, and so is the legal side. Downloading music you don't have the rights to is illegal in plenty of countries, Norway included. The folder source works on its own.
 
 ## Working on it
 

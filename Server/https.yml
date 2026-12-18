@@ -1,0 +1,17 @@
+# Reaching meMusic Server from the internet at your own domain, with HTTPS certificates fetched and renewed by Caddy.
+# setup.sh adds this to COMPOSE_FILE when you pick it. The domain's DNS has to point here, with ports 80 and 443
+# forwarded to this machine. Caddy streams responses as they come, so music plays while it downloads.
+services:
+  caddy:
+    image: caddy:2.8
+    container_name: memusic-https
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${MEMUSIC_DOMAIN:-localhost} --to memusic:8484
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./data/caddy:/data # certificates
+    depends_on:
+      memusic:
+        condition: service_started

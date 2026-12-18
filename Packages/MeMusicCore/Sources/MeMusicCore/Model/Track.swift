@@ -10,9 +10,11 @@ public struct TrackMeta: Codable, Hashable, Sendable {
     public var duration: TimeInterval
     public var format: AudioFormat
     public var hasArt: Bool
+    /// ReplayGain levels, when the file (or its server) has them.
+    public var loudness: Loudness?
 
     public init(title: String? = nil, artist: String? = nil, album: String? = nil, trackNumber: Int? = nil,
-                discNumber: Int? = nil, duration: TimeInterval, format: AudioFormat, hasArt: Bool) {
+                discNumber: Int? = nil, duration: TimeInterval, format: AudioFormat, hasArt: Bool, loudness: Loudness? = nil) {
         self.title = title
         self.artist = artist
         self.album = album
@@ -21,6 +23,7 @@ public struct TrackMeta: Codable, Hashable, Sendable {
         self.duration = duration
         self.format = format
         self.hasArt = hasArt
+        self.loudness = loudness
     }
 }
 

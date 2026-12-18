@@ -35,6 +35,8 @@ public actor Auth {
         var owner: Bool?
         var created: Double
         var usage: Usage?
+        /// Where their notifications go: an ntfy topic URL, set from the app.
+        var ntfy: String?
     }
 
     public enum Event: Sendable { case search, request, delivered(bytes: Int64), rejected }
@@ -163,6 +165,20 @@ public actor Auth {
         usersFile.save(users)
         log("added user \(name), priority \(user.priority)")
         return user
+    }
+
+    /// A user's ntfy topic URL (nil = the owner's default from MEMUSIC_NTFY_URL, or none).
+    public func ntfy(_ user: String?) -> String? {
+        let name = user ?? owner
+        return users.first { $0.name == name }?.ntfy
+    }
+
+    func setNtfy(_ user: String?, _ url: String?) {
+        let name = user ?? owner
+        guard let i = users.firstIndex(where: { $0.name == name }) else { return }
+        users[i].ntfy = url
+        usersFile.save(users)
+        log("user \(name): notifications \(url == nil ? "off" : "on")")
     }
 
     func setPriority(_ name: String, _ priority: Int) -> Bool {

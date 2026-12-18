@@ -1,8 +1,8 @@
 import Foundation
 
-/// Turns Soulseek folder and file names into something readable.
+/// Turns folder and file names as people save them into something readable.
 ///
-/// Much of Soulseek is "scene" naming: underscores for spaces, hyphens between fields, tags at the end:
+/// Much of it is "scene" naming: underscores for spaces, hyphens between fields, tags at the end:
 ///     No_Doubt-Tragic_Kingdom-CD-FLAC-1995-PERFECT     → No Doubt · Tragic Kingdom · 1995
 ///     Wet_Leg-Moisturizer-24BIT-96KHZ-WEB-FLAC-2025-X  → Wet Leg · Moisturizer · 2025
 ///     10-no_doubt-dont_speak.flac                      → No Doubt · Dont Speak
@@ -84,7 +84,7 @@ public enum Names {
     }
 
     /// "dont_speak_(extended_version)" → "Dont Speak (Extended Version)". Only all-lowercase names get title-cased, so
-    /// "AC_DC" or "deadmau5" style names the sharer typed with care are left as they are.
+    /// "AC_DC" or "deadmau5" style names someone typed with care are left as they are.
     public static func words(_ token: String) -> String {
         let spaced = token.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespaces)
         guard spaced == spaced.lowercased() else { return spaced }

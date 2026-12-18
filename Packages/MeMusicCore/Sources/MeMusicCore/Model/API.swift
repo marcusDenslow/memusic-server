@@ -13,6 +13,15 @@ public struct ServerInfo: Codable, Sendable {
     public var status: [SourceState]?
     /// The server owner's Spotify app (client ID only, no secret), for importing playlists from the phone.
     public var spotifyClientID: String?
+    /// What this server can do beyond the basics, for clients to check before offering it: "stream" (play a search
+    /// result as it arrives, `JobRequest.stream`), "remove" (delete from it, `CatalogRemoveRequest`), "invite"
+    /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums).
+    public var features: [String]?
+    /// The caller is the server's owner: may invite people from the phone.
+    public var owner: Bool?
+    /// The song check (each download's sound looked up in AcoustID): "on", or why it's off ("no AcoustID key…").
+    /// nil from a server without it (before 0.5).
+    public var songCheck: String?
 
     public struct SourceState: Codable, Sendable {
         public var id: String
@@ -72,6 +81,10 @@ public struct PairCode: Codable, Sendable {
         self.urls = urls
     }
 
+    /// The link to send someone (an invite only): the meMusic website's join page when the server knows the site,
+    /// else this server's own invite page when it has an https:// address. Nil: only `link` will do.
+    public var invite: String?
+
     /// `memusic://pair?url=…&url=…&code=…`: opens the app's pairing sheet with both filled in.
     public var link: String {
         var c = URLComponents()
@@ -79,6 +92,36 @@ public struct PairCode: Codable, Sendable {
         c.host = "pair"
         c.queryItems = urls.map { URLQueryItem(name: "url", value: $0) } + [URLQueryItem(name: "code", value: code)]
         return c.string ?? "memusic://pair?code=\(code)"
+    }
+
+    /// Addresses fit to send to someone outside: only the https:// ones when there are any (the LAN and Tailscale
+    /// addresses mean nothing to them), else all.
+    public var publicURLs: [String] {
+        let open = urls.filter { $0.hasPrefix("https://") }
+        return open.isEmpty ? urls : open
+    }
+
+    /// `https://<site>/join#url=…&code=…`: the website's join page. Everything after the `#` stays in the browser,
+    /// so the site never sees the server's address or the code. Opens the app straight away where it can (a
+    /// universal link), and offers the App Store where meMusic isn't installed.
+    public static func join(site: String, urls: [String], code: String) -> String {
+        var c = URLComponents()
+        c.queryItems = urls.map { URLQueryItem(name: "url", value: $0) } + [URLQueryItem(name: "code", value: code)]
+        let base = site.hasSuffix("/") ? String(site.dropLast()) : site
+        return base + "/join#" + (c.percentEncodedQuery ?? "code=\(code)")
+    }
+}
+
+/// `POST /v1/invites` (the owner's phones and the server's command line): an invite link for someone, made a user of
+/// their own if they aren't one yet.
+public struct InviteRequest: Codable, Sendable {
+    public var user: String
+    /// How long the link works, 1–30 days (default 7).
+    public var days: Int?
+
+    public init(user: String, days: Int? = nil) {
+        self.user = user
+        self.days = days
     }
 }
 
@@ -116,10 +159,19 @@ public struct JobRequest: Codable, Sendable {
     /// A `Candidate.id` from a search that's still fresh (the server keeps searches for an hour).
     public var candidate: String
     public var playlist: String?
+    /// Play it now rather than deliver it (▶ in search): each track is offered to the phone (`Job.playable`) the
+    /// moment it has arrived and passed its check, and the phone streams it. Nothing goes to the phone's inbox.
+    /// Servers that don't know it (before 0.2, no "stream" in `ServerInfo.features`) make an ordinary request.
+    public var stream: Bool?
+    /// With `stream`: file it into the server's library afterwards (the default), or keep it only a week after it
+    /// was last played.
+    public var keep: Bool?
 
-    public init(candidate: String, playlist: String? = nil) {
+    public init(candidate: String, playlist: String? = nil, stream: Bool? = nil, keep: Bool? = nil) {
         self.candidate = candidate
         self.playlist = playlist
+        self.stream = stream
+        self.keep = keep
     }
 }
 
@@ -231,5 +283,83 @@ public struct ImportStatus: Codable, Sendable, Identifiable {
         self.requested = requested
         self.notFound = notFound
         self.done = done
+    }
+}
+
+/// `GET` / `PUT /v1/me/notify`: where this user's "ready" and "couldn't get it" notifications go. nil = nowhere.
+public struct NotifySettings: Codable, Sendable {
+    /// An ntfy topic URL: "https://ntfy.sh/memusic-k3j9…".
+    public var ntfy: String?
+
+    public init(ntfy: String?) {
+        self.ntfy = ntfy
+    }
+}
+
+// MARK: - Upgrades to lossless
+
+/// `POST /v1/upgrades`: albums the phone has only as MP3 or AAC, to find lossless copies of. The server searches its
+/// sources for each in turn (behind people searching, like an import), requests the best lossless copy whose title,
+/// artist and track count fit, and marks the request `replaces` the phone's album. Servers with "upgrade" in
+/// `ServerInfo.features` (0.5 on).
+public struct UpgradeRequest: Codable, Sendable {
+    public var quality: ImportQuality
+    public var albums: [UpgradeWanted]
+
+    public init(quality: ImportQuality, albums: [UpgradeWanted]) {
+        self.quality = quality
+        self.albums = albums
+    }
+}
+
+public struct UpgradeWanted: Codable, Sendable, Hashable {
+    /// The phone's id for the album; handed back on the request and the delivered item (`replaces`).
+    public var key: String
+    public var title: String
+    public var artist: String?
+    public var year: String?
+    /// How many songs the phone has of it: a copy with fewer is a different release.
+    public var tracks: Int
+    /// What it is now, for the list: "MP3 320".
+    public var format: String?
+
+    public init(key: String, title: String, artist: String?, year: String? = nil, tracks: Int, format: String? = nil) {
+        self.key = key
+        self.title = title
+        self.artist = artist
+        self.year = year
+        self.tracks = tracks
+        self.format = format
+    }
+}
+
+/// `GET /v1/upgrades`: one album's upgrade, newest first.
+public struct UpgradeStatus: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { key }
+    public var key: String
+    public var title: String
+    public var artist: String?
+    /// What it was: "MP3 320".
+    public var format: String?
+    /// "waiting", "searching", "requested" (`job` is fetching it), "notFound" (no lossless copy that fits). A string,
+    /// so a newer server can add one.
+    public var state: String
+    /// The request fetching the lossless copy; its own state says how that's going.
+    public var job: String?
+    /// The copy picked: "FLAC 24/96 · 12 songs".
+    public var found: String?
+    /// Seconds since 1970.
+    public var created: Double
+
+    public init(key: String, title: String, artist: String?, format: String?, state: String, job: String? = nil,
+                found: String? = nil, created: Double = Date().timeIntervalSince1970) {
+        self.key = key
+        self.title = title
+        self.artist = artist
+        self.format = format
+        self.state = state
+        self.job = job
+        self.found = found
+        self.created = created
     }
 }

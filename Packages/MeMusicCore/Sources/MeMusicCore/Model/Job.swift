@@ -43,7 +43,7 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     public var reason: String?
     /// 1 for the first copy, up to `maxAttempts`.
     public var attempt: Int
-    /// Waiting in the sharer's queue: our place in it, when they say.
+    /// Waiting in line at the source: our place, when it says.
     public var place: Int?
     /// What the check found, once it has run.
     public var verdict: Verdict?
@@ -52,6 +52,15 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     /// While downloading: bytes per second right now, and seconds left at that rate.
     public var speed: Double?
     public var eta: Double?
+    /// Asked for with ▶ (`JobRequest.stream`): played as it arrives, filed on the server, never delivered.
+    public var stream: Bool?
+    /// A play-now request's tracks that have arrived and passed their check, as a catalogue album: the phone plays
+    /// each through `GET /v1/catalog/tracks/{id}` as soon as it shows up here. Grows while the rest arrive; starts
+    /// over if a copy is thrown out and the next one tried.
+    public var playable: CatalogAlbumDetail?
+    /// Upgrading something already on the phone to lossless: the phone's id for it (an album's), handed back on the
+    /// delivered `InboxItem` so the phone swaps the files under it instead of adding a second copy.
+    public var replaces: String?
 
     // The details, only from `GET /v1/jobs/{id}` (the list leaves them out to stay small).
     /// What happened, oldest first.
@@ -105,6 +114,9 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
         /// `Verifier.Report.levels`: dB against the 10–12 kHz reference, every 500 Hz from 500 Hz up.
         public var levels: [Float]?
         public var sampleRate: Double?
+        /// What the song really is, by its sound (AcoustID), against what its tags say. nil: not checked (no
+        /// AcoustID key on the server, or an older server).
+        public var heard: Heard?
 
         public init(name: String, state: String, verdict: Verdict? = nil, levels: [Float]? = nil, sampleRate: Double? = nil) {
             self.name = name
@@ -115,6 +127,28 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
         }
     }
 
+    /// A track's sound, looked up: is it the song its tags say?
+    public struct Heard: Codable, Hashable, Sendable {
+        /// "same": the song it says. "other": another song by the same artist (a mislabelled track; it plays on).
+        /// "different": someone else's song altogether, which counts against the copy. "unknown": AcoustID doesn't
+        /// know the sound (or couldn't be asked). A string, so a newer server can add one.
+        public var state: String
+        /// What the sound is, when known: the recording's title and artists, as MusicBrainz has them.
+        public var title: String?
+        public var artist: String?
+        /// What the file's tags (or its name) said it was.
+        public var tagged: String?
+
+        public init(state: String, title: String? = nil, artist: String? = nil, tagged: String? = nil) {
+            self.state = state
+            self.title = title
+            self.artist = artist
+            self.tagged = tagged
+        }
+
+        public static let same = "same", other = "other", different = "different", unknown = "unknown"
+    }
+
     /// The list version: everything but the details.
     public var summary: Job {
         var copy = self
@@ -122,6 +156,7 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
         copy.files = nil
         copy.checks = nil
         copy.rejectedChecks = nil
+        copy.playable = nil
         return copy
     }
 

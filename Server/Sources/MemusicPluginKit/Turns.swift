@@ -4,7 +4,7 @@ import Foundation
 /// through its songs) with `Requester.$current.withValue`, and read deep inside a source, so sources can queue fairly
 /// without the `Source` protocol having to carry it. Unstructured `Task {}`s inherit it, which is how it gets from a
 /// route through `Searches` into a source's search.
-public struct Requester: Sendable {
+public struct Requester: Codable, Sendable {
     public var user: String
     /// Higher goes first (`memusic users NAME --priority N`).
     public var priority: Int
@@ -25,7 +25,7 @@ public struct Requester: Sendable {
 
     /// Who goes first: people before imports, then priority, then whoever had a turn longest ago. Nil for a tie,
     /// which the caller breaks by first come.
-    static func before(_ a: Requester, _ aLast: Date, _ b: Requester, _ bLast: Date) -> Bool? {
+    public static func before(_ a: Requester, _ aLast: Date, _ b: Requester, _ bLast: Date) -> Bool? {
         if a.background != b.background { return !a.background }
         if a.priority != b.priority { return a.priority > b.priority }
         if aLast != bLast { return aLast < bLast }

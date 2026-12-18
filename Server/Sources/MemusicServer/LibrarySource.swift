@@ -210,6 +210,7 @@ public actor LibrarySource: Source {
             files[n].bytes = files[n].size
             files[n].state = "done"
             await report(.files(files))
+            await report(.landed(target.lastPathComponent))
             await report(
                 .progress(fraction: Double(done) / Double(total), speed: nil, eta: nil, place: nil))
         }
@@ -217,6 +218,9 @@ public actor LibrarySource: Source {
     }
 
     public func cancel(_ offer: Offer) async {}
+
+    /// Look again the next time it's asked, rather than when the index is ten minutes old: something was just filed.
+    func invalidate() { indexed = nil }
 
     func snapshot() async -> [Album] {
         await ensureIndex()
@@ -309,7 +313,9 @@ public actor LibrarySource: Source {
         Dictionary(grouping: values, by: { $0 }).max { $0.value.count < $1.value.count }?.key
     }
 
-    private nonisolated static func readTrack(_ url: URL, size: Int64) -> Track? {
+    /// A file's tags, length and format (FLAC read directly, anything else through ffprobe). Also what a play-now
+    /// request offers each track as.
+    nonisolated static func readTrack(_ url: URL, size: Int64) -> Track? {
         if url.pathExtension.lowercased() == "flac" {
             guard let info = FLACReader.read(url) else { return nil }
             let c = info.comments

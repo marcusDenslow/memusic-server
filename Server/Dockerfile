@@ -11,9 +11,8 @@ WORKDIR /src
 #    system. With BuildKit, a cache mount would fix that; plain `docker build` has none.)
 COPY Packages/MeMusicCore/Package.swift Packages/MeMusicCore/
 COPY Server/Package.swift Server/Package.resolved Server/
-RUN mkdir -p Packages/MeMusicCore/Sources/MeMusicCore Packages/MeMusicCore/Sources/SoulseekKit \
-        Packages/MeMusicCore/Tests/MeMusicCoreTests \
-        Server/Sources/MemusicServer Server/Sources/MemusicSoulseek Server/Sources/memusic \
+RUN mkdir -p Packages/MeMusicCore/Sources/MeMusicCore Packages/MeMusicCore/Tests/MeMusicCoreTests \
+        Server/Sources/MemusicPluginKit Server/Sources/MemusicServer Server/Sources/memusic \
     && cd Server && swift package resolve \
     && rm -rf /src/Packages/MeMusicCore/Sources /src/Packages/MeMusicCore/Tests /src/Server/Sources
 
@@ -26,9 +25,10 @@ RUN cd Server && swift build -c release --static-swift-stdlib --product memusic 
     && cp "$(swift build -c release --show-bin-path)/memusic" /usr/local/bin/memusic
 
 FROM ubuntu:noble
-# ffmpeg decodes downloads for the lossless check; libcurl carries Foundation's HTTP client.
+# ffmpeg decodes downloads for the lossless check; fpcalc (Chromaprint) fingerprints them for the song check;
+# libcurl carries Foundation's HTTP client.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libcurl4 ca-certificates tzdata \
+    && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools libcurl4 ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/memusic /usr/local/bin/memusic
 ENV MEMUSIC_DATA=/config MEMUSIC_MUSIC=/music

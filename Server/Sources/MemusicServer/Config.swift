@@ -1,19 +1,27 @@
 import Foundation
 
-/// Where everything lives and how to reach slskd. Read from environment variables (what Docker passes), falling
-/// back to defaults that suit a plain install. Every path is created on start.
+/// Where everything lives and which source plugins to use. Read from environment variables (what Docker passes),
+/// falling back to defaults that suit a plain install. Every path is created on start.
 ///
 ///     MEMUSIC_DATA          tokens, jobs, the server's own token          /config in Docker
 ///     MEMUSIC_MUSIC         inbox/ (checked, waiting for the phone)       /music in Docker
 ///                           library/ (delivered, archived)
-///     MEMUSIC_INCOMING      where slskd saves downloads                   default <music>/incoming
+///     MEMUSIC_INCOMING      where plugins may put downloads in progress   default <music>/incoming
 ///     MEMUSIC_PORT          8484
 ///     MEMUSIC_NAME          shown on the phone ("LFS")
 ///     MEMUSIC_URLS          comma-separated addresses the phone may use: "http://100.64.0.1:8484,http://192.168.68.100:8484"
 ///     MEMUSIC_LIBRARY_PATHS comma-separated folders of music you already have (the library source)
+///     MEMUSIC_NTFY_URL      the owner's notifications, an ntfy topic (https://ntfy.sh/<topic>); each user can set
+///                           their own from the app
 ///     MEMUSIC_REVIEW_CODE   a pairing code that never expires, for a demo server (App Review); leave unset otherwise
-///     SLSKD_API_KEY         the soulseek source: the key slskd was started with
-///     SLSKD_URL             and where slskd is (default http://slskd:5030, its name in compose.yml)
+///     MEMUSIC_SITE_URL      the meMusic website ("https://memusic.example"): invites go through its join page, which
+///                           opens the app or offers the App Store. Unset: invites use this server's own page
+///     MEMUSIC_PLUGINS       source plugins, comma-separated <id>=<url>: "bandcamp=http://memusic-bandcamp:8485"
+///     MEMUSIC_PLUGIN_<ID>   the same, one per variable (what a plugin's compose file sets): MEMUSIC_PLUGIN_BANDCAMP=http://…
+///     MEMUSIC_PLUGIN_KEY    shared with the plugins; every call to them carries it
+///     MEMUSIC_ACOUSTID_KEY  your AcoustID API key (acoustid.org/api-key): checks each downloaded song is the song it
+///                           says it is, by its sound (SongCheck). Needed from 2027; unset = no song check then
+///     MEMUSIC_ACOUSTID_APP  the application's AcoustID key, when it isn't built in (SongCheck.builtInAppKey)
 public struct ServerConfig: Sendable {
     public var data: URL
     public var music: URL
@@ -21,12 +29,22 @@ public struct ServerConfig: Sendable {
     public var port: Int
     public var name: String
     public var urls: [String]
-    public var slskdURL: URL?
-    public var slskdKey: String?
+    /// Source plugins: id and where to reach it.
+    public var plugins: [(id: String, url: URL)]
+    public var pluginKey: String?
     public var libraryPaths: [URL]
     public var reviewCode: String?
     /// MEMUSIC_SPOTIFY_CLIENT_ID: the owner's Spotify app, handed to paired phones for importing playlists.
     public var spotifyClientID: String?
+    /// MEMUSIC_NTFY_URL: where the owner's "ready" and "failed" notifications go, until set from the app.
+    public var ntfyURL: String?
+    /// MEMUSIC_SITE_URL: the meMusic website, for invite links.
+    public var siteURL: String?
+    /// The application's AcoustID key (built in, or MEMUSIC_ACOUSTID_APP) and the owner's own (MEMUSIC_ACOUSTID_KEY).
+    public var acoustIDApp: String?
+    public var acoustIDUser: String?
+    /// MEMUSIC_ACOUSTID_URL: AcoustID's lookup address, for a mirror or a test; normally unset.
+    public var acoustIDURL: URL?
 
     public var inbox: URL { music.appending(path: "inbox") }
     public var library: URL { music.appending(path: "library") }
@@ -44,13 +62,34 @@ public struct ServerConfig: Sendable {
             port: port,
             name: env["MEMUSIC_NAME"].flatMap { $0.isEmpty ? nil : $0 } ?? host,
             urls: (env["MEMUSIC_URLS"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
-            slskdURL: env["SLSKD_URL"].flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? URL(string: "http://slskd:5030"),
-            slskdKey: env["SLSKD_API_KEY"].flatMap { $0.isEmpty ? nil : $0 },
+            plugins: plugins(env),
+            pluginKey: env["MEMUSIC_PLUGIN_KEY"].flatMap { $0.isEmpty ? nil : $0 },
             libraryPaths: (env["MEMUSIC_LIBRARY_PATHS"] ?? "").split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) },
             reviewCode: env["MEMUSIC_REVIEW_CODE"].flatMap { $0.count == 6 && $0.allSatisfy(\.isNumber) ? $0 : nil },
-            spotifyClientID: env["MEMUSIC_SPOTIFY_CLIENT_ID"].flatMap { $0.isEmpty ? nil : $0 }
+            spotifyClientID: env["MEMUSIC_SPOTIFY_CLIENT_ID"].flatMap { $0.isEmpty ? nil : $0 },
+            ntfyURL: env["MEMUSIC_NTFY_URL"].flatMap { $0.hasPrefix("http") ? $0 : nil },
+            siteURL: env["MEMUSIC_SITE_URL"].flatMap { $0.hasPrefix("https://") ? $0 : nil },
+            acoustIDApp: (env["MEMUSIC_ACOUSTID_APP"].flatMap { $0.isEmpty ? nil : $0 } ?? SongCheck.builtInAppKey)
+                .trimmingCharacters(in: .whitespaces).nilIfEmpty,
+            acoustIDUser: env["MEMUSIC_ACOUSTID_KEY"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
+            acoustIDURL: env["MEMUSIC_ACOUSTID_URL"].flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil }
         )
+    }
+
+    /// MEMUSIC_PLUGINS ("id=url,id=url") and MEMUSIC_PLUGIN_<ID>=url, one entry per id, sorted so the order is stable.
+    static func plugins(_ env: [String: String]) -> [(id: String, url: URL)] {
+        var found: [String: URL] = [:]
+        for entry in (env["MEMUSIC_PLUGINS"] ?? "").split(separator: ",") {
+            let parts = entry.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, !parts[0].isEmpty, let url = URL(string: parts[1]), url.scheme != nil { found[parts[0].lowercased()] = url }
+        }
+        for (name, value) in env where name.hasPrefix("MEMUSIC_PLUGIN_") && name != "MEMUSIC_PLUGIN_KEY" {
+            let id = name.dropFirst("MEMUSIC_PLUGIN_".count).lowercased()
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            if !id.isEmpty, !trimmed.isEmpty, let url = URL(string: trimmed), url.scheme != nil { found[id] = url }
+        }
+        return found.sorted { $0.key < $1.key }.map { (id: $0.key, url: $0.value) }
     }
 
     func prepare() throws {
@@ -58,6 +97,10 @@ public struct ServerConfig: Sendable {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 /// A Codable value kept in one JSON file, written atomically.

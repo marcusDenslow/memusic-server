@@ -17,6 +17,11 @@ import MeMusicCore
 /// of the same priority take turns.
 ///
 /// Each job also narrates itself (`Job.steps`, `files`, `checks`) for the app's "Show what's happening" page.
+///
+/// A play-now request (▶ in search, `Job.stream`) goes the same way with three differences: each track is checked the
+/// moment it lands and offered to the phone at once (`Job.playable`, served from the `Shelf`), so an album starts on
+/// its first track; a copy stuck in a queue at its source gives way to the next one after `streamPatience`; and at the end
+/// it's filed on the server (library, or music/stream when not kept) instead of waiting in the inbox for the phone.
 public actor Pipeline {
     struct Record: Codable {
         var job: Job
@@ -26,10 +31,13 @@ public actor Pipeline {
         /// Set once it's checked and ready.
         var item: InboxItem?
         var finished: Double?
+        /// A play-now request: file it into the library afterwards (nil = yes), or keep it only a week.
+        var keep: Bool?
     }
 
     private let config: ServerConfig
     private let auth: Auth
+    private let notifier: Notifier
     private let sources: [String: any Source]
     private let store: JSONFile<[Record]>
     private var records: [Record]
@@ -39,16 +47,37 @@ public actor Pipeline {
     private var loop: Task<Void, Never>?
     /// When each user's last fetch started, so users of the same priority take turns.
     private var lastStart: [String: Date] = [:]
+    /// Told whenever something is filed into the library or a user's folder (the catalogue looks again).
+    private var onFiled: (@Sendable () async -> Void)?
+    /// When each running fetch started (or picked up after a restart).
+    private var fetchStarted: [String: Date] = [:]
+    /// Play-now requests: tracks that have landed and wait for their check, one checker per request.
+    private var streamQueue: [String: [String]] = [:]
+    private var streamCheckers: Set<String> = []
+    /// Where play-now songs go when they aren't kept, and every play-now song's file by its track id.
+    nonisolated let shelf: Shelf
+    /// Whether each song is the song it says, by its sound (AcoustID). nil when it's off; `songCheckOff` says why.
+    private let songCheck: SongCheck?
+    private let songCheckOff: String?
+    private var streamRoot: URL { config.music.appending(path: "stream") }
 
     /// How many requests fetch at once…
     static let parallel = 2
     /// …plus this many more, only for the top-priority user's own requests (not imports).
     static let express = 1
+    /// Play-now requests have slots of their own: someone is waiting with headphones on.
+    static let streams = 2
+    /// A play-now copy that hasn't sent a byte after this long gives way to the next copy.
+    static let streamPatience: TimeInterval = 45
 
     public init(config: ServerConfig, auth: Auth, sources: [any Source]) {
         self.config = config
         self.auth = auth
+        notifier = Notifier(auth: auth, config: config)
         self.sources = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        shelf = Shelf(file: config.data.appending(path: "shelf.json"))
+        songCheck = SongCheck.make(config)
+        songCheckOff = SongCheck.unavailable(config)
         let url = config.data.appending(path: "jobs.json")
         store = JSONFile(url: url)
         if let loaded = store.load() {
@@ -62,6 +91,16 @@ public actor Pipeline {
             }
         }
     }
+
+    func whenFiled(_ action: @escaping @Sendable () async -> Void) { onFiled = action }
+
+    private func filed() {
+        guard let onFiled else { return }
+        Task { await onFiled() }
+    }
+
+    /// Sends a test notification to this user's topic.
+    func testNotification(user: String?) async throws { try await notifier.test(user: user) }
 
     public func start() async {
         guard loop == nil else { return }
@@ -82,19 +121,24 @@ public actor Pipeline {
 
     // MARK: API
 
-    func add(_ offer: Offer, alternates: [Offer], playlist: String?, importID: String? = nil, user: String) -> Job {
-        var job = Job(id: "j" + randomToken(10), candidate: offer.candidate, playlist: playlist)
+    func add(_ offer: Offer, alternates: [Offer], playlist: String?, importID: String? = nil, user: String,
+             stream: Bool = false, keep: Bool = true, replaces: String? = nil) -> Job {
+        var job = Job(id: "j" + randomToken(10), candidate: offer.candidate, playlist: stream ? nil : playlist)
         job.importID = importID
+        job.replaces = stream ? nil : replaces
         job.user = user
+        if stream { job.stream = true }
         let auth = auth
         Task { await auth.count(user, .request) }
-        records.append(Record(job: job, offer: offer, alternates: alternates))
+        records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil))
         let i = records.count - 1
         let others = alternates.count
-        note(i, "ask", "Requested \(offer.candidate.title) as \(offer.candidate.label) from \(sourceName(offer))"
-            + (others > 0 ? ". \(others) other \(others == 1 ? "copy" : "copies") of it to fall back on." : "."))
+        note(i, "ask", (stream ? "Asked to play \(offer.candidate.title) now, " : "Requested \(offer.candidate.title) ")
+            + "as \(offer.candidate.label) from \(sourceName(offer))"
+            + (others > 0 ? ". \(others) other \(others == 1 ? "copy" : "copies") of it to fall back on." : ".")
+            + (stream ? " Each track goes to the phone the moment it's here and checked." : ""))
         save()
-        log("job \(job.id) for \(user): \(offer.candidate.title) (\(offer.candidate.label)) from \(sourceName(offer)), \(others) other copies")
+        log("job \(job.id) for \(user)\(stream ? " (play now)" : ""): \(offer.candidate.title) (\(offer.candidate.label)) from \(sourceName(offer)), \(others) other copies")
         return job
     }
 
@@ -127,7 +171,10 @@ public actor Pipeline {
         guard let r = record(id), visible(r, to: viewer) else { return false }
         fetches[id]?.cancel()
         fetches[id] = nil
+        streamQueue[id] = nil
         if r.job.state == .downloading || r.job.state == .queued { await sources[r.offer.candidate.source]?.cancel(r.offer) }
+        // A play-now request that finished is filed already; one still on its way takes its tracks with it.
+        if r.job.stream == true, r.job.state != .delivered { await shelf.forget(folder(id)) }
         try? FileManager.default.removeItem(at: folder(id))
         records.removeAll { $0.job.id == id }
         busy.remove(id)
@@ -155,7 +202,6 @@ public actor Pipeline {
         let bytes = item.files.reduce(Int64(0)) { $0 + $1.bytes }
         let auth = auth
         Task { await auth.count(user, .delivered(bytes: bytes)) }
-        let archive = owners ? config.library : config.music.appending(path: "users/\(fileSafe(user ?? "unknown"))")
         let fm = FileManager.default
         let source = folder(id)
         guard sources[records[i].offer.candidate.source]?.archivesDeliveries ?? true else {
@@ -169,29 +215,72 @@ public actor Pipeline {
             log("job \(id): delivered")
             return true
         }
-        let target = item.kind == .album
-            ? archive.appending(path: fileSafe([item.artist, item.title].compactMap { $0 }.joined(separator: " - ")))
-            : archive.appending(path: "Songs")
-        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-        for file in (try? fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)) ?? [] {
-            let dest = target.appending(path: file.lastPathComponent)
-            try? fm.removeItem(at: dest)
-            try? fm.moveItem(at: file, to: dest)
-        }
-        try? fm.removeItem(at: source)
+        let target = archiveFolder(for: item, owners: owners, user: user)
+        Self.move(source, into: target)
         records[i].job.state = .delivered
         records[i].item = nil
         records[i].finished = Date().timeIntervalSince1970
         note(i, "done", "The phone has all \(item.files.count) files. The server's copy moved to \(owners ? "library" : "users/\(fileSafe(user ?? "unknown"))")/\(target.lastPathComponent).")
         save()
+        filed()
         log("job \(id): delivered, archived to \(target.lastPathComponent)")
         return true
     }
+
+    /// Where a finished request is kept on the server: the owner's in the library (which the library source can offer
+    /// again); everyone else's in music/users/<name>, so they don't turn up as the owner's music. An album gets its
+    /// own "Artist - Album" folder; songs share Songs.
+    /// An album never goes into a folder that already has music (another copy of it, got before): it gets one of its
+    /// own, "Artist - Album (2)", so two copies never mix into one 30-song album, and either can be deleted whole.
+    private func archiveFolder(for item: InboxItem, owners: Bool, user: String?) -> URL {
+        let archive = owners ? config.library : config.music.appending(path: "users/\(fileSafe(user ?? "unknown"))")
+        return item.kind == .album
+            ? Self.ownFolder(archive.appending(path: fileSafe([item.artist, item.title].compactMap { $0 }.joined(separator: " - "))))
+            : archive.appending(path: "Songs")
+    }
+
+    /// `target`, or "… (2)", "… (3)"… if music is already in it.
+    static func ownFolder(_ target: URL) -> URL {
+        var candidate = target, n = 2
+        while !audioFiles(in: candidate).isEmpty {
+            candidate = target.deletingLastPathComponent().appending(path: "\(target.lastPathComponent) (\(n))")
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Every file of a request's folder into `target`, then the folder goes. A file of the same name already there is
+    /// replaced, unless `keepOthers` (a shared folder like Songs) and it's a different file (another size): then the
+    /// new one gets a number ("Intro 2.flac"). Returns where each file went, old path → new.
+    @discardableResult
+    private static func move(_ source: URL, into target: URL, keepOthers: Bool = false) -> [String: String] {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        var moved: [String: String] = [:]
+        for file in (try? fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)) ?? [] {
+            var dest = target.appending(path: file.lastPathComponent)
+            if keepOthers, fm.fileExists(atPath: dest.path), size(of: dest) != size(of: file) {
+                let base = file.deletingPathExtension().lastPathComponent, ext = file.pathExtension
+                var n = 2
+                repeat {
+                    dest = target.appending(path: ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+                    n += 1
+                } while fm.fileExists(atPath: dest.path) && size(of: dest) != size(of: file)
+            }
+            try? fm.removeItem(at: dest)
+            if (try? fm.moveItem(at: file, to: dest)) != nil { moved[file.path] = dest.path }
+        }
+        try? fm.removeItem(at: source)
+        return moved
+    }
+
+    private static func size(of url: URL) -> Int? { try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize }
 
     // MARK: The loop
 
     private func tick() async {
         prune()
+        await giveUpOnQueues()
         // After a restart, pick fetches back up.
         for r in records where r.job.state == .downloading && !busy.contains(r.job.id) { launchFetch(r.job.id) }
         if records.contains(where: { $0.job.state == .queued }) {
@@ -201,31 +290,57 @@ public actor Pipeline {
         // Checks and covers that aren't running (after a restart, say).
         for r in records where !busy.contains(r.job.id) {
             switch r.job.state {
-            case .verifying: launchCheck(r.job.id)
+            case .verifying: if r.job.stream == true { resumeStreamChecks(r.job.id) } else { launchCheck(r.job.id) }
             case .finishing: launchFinish(r.job.id)
             default: break
             }
         }
     }
 
+    /// Play-now requests whose copy hasn't sent a byte in `streamPatience`: someone is waiting to hear it, so the next
+    /// copy gets a go. With no other copy left it keeps waiting, which beats giving up.
+    private func giveUpOnQueues() async {
+        let now = Date()
+        let stuck = records.filter { r in
+            r.job.stream == true && r.job.state == .downloading && (r.job.progress ?? 0) == 0 && !r.alternates.isEmpty
+                && fetchStarted[r.job.id].map { now.timeIntervalSince($0) > Self.streamPatience } == true
+        }.map(\.job.id)
+        for id in stuck {
+            fetches[id]?.cancel()
+            fetches[id] = nil
+            busy.remove(id)
+            fetchStarted[id] = nil
+            await next(id, because: "Nothing arrived after \(Int(Self.streamPatience)) s (waiting in line at the source, most likely)", rejected: false)
+        }
+    }
+
     /// Start what's waiting, in turn order, while there are slots.
     private func startWaiting(_ priority: [String: Int]) {
         let top = priority.values.max() ?? 0
-        struct Waiting { let id: String; let express: Bool; let who: Requester; let last: Date; let created: Double }
+        struct Waiting { let id: String; let stream: Bool; let express: Bool; let who: Requester; let last: Date; let created: Double }
         let waiting = records.filter { $0.job.state == .queued }.map { r -> Waiting in
             let user = r.job.user ?? ""
             let rank = priority[user] ?? Int.min / 2
-            return Waiting(id: r.job.id, express: r.job.importID == nil && rank >= top,
+            return Waiting(id: r.job.id, stream: r.job.stream == true, express: r.job.importID == nil && rank >= top,
                            who: Requester(user: user, priority: rank, background: r.job.importID != nil),
                            last: lastStart[user] ?? .distantPast, created: r.job.created)
         }.sorted { a, b in
+            if a.stream != b.stream { return a.stream }
             if a.express != b.express { return a.express }
             return Requester.before(a.who, a.last, b.who, b.last) ?? (a.created < b.created)
         }
-        var running = records.filter { $0.job.state == .downloading && busy.contains($0.job.id) }.count
-        for w in waiting where running < (w.express ? Self.parallel + Self.express : Self.parallel) {
+        let fetching = records.filter { $0.job.state == .downloading && busy.contains($0.job.id) }
+        var streams = fetching.filter { $0.job.stream == true }.count
+        var running = fetching.count - streams
+        for w in waiting {
+            if w.stream {
+                guard streams < Self.streams else { continue }
+                streams += 1
+            } else {
+                guard running < (w.express ? Self.parallel + Self.express : Self.parallel) else { continue }
+                running += 1
+            }
             launchFetch(w.id)
-            running += 1
         }
     }
 
@@ -238,25 +353,29 @@ public actor Pipeline {
             return
         }
         busy.insert(id)
+        fetchStarted[id] = .now
         let resuming = records[i].job.state == .downloading
         records[i].job.state = .downloading
         if !resuming { records[i].job.progress = 0 }
         save()
         let dir = folder(id)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Everything the fetch says is tied to this copy: one given up on mid-fetch (a play-now request moving on from
+        // a queue) may still say something while the next copy is already on its way.
+        let attempt = records[i].job.attempt
         fetches[id] = Task {
             do {
-                try await source.fetch(offer, into: dir) { event in await self.fetchEvent(id, event) }
-                self.fetched(id)
+                try await source.fetch(offer, into: dir) { event in await self.fetchEvent(id, attempt, event) }
+                self.fetched(id, attempt)
             } catch is CancellationError {
             } catch {
-                await self.fetchFailed(id, error)
+                await self.fetchFailed(id, attempt, error)
             }
         }
     }
 
-    private func fetchEvent(_ id: String, _ event: FetchEvent) {
-        guard let i = index(id), records[i].job.state == .downloading else { return }
+    private func fetchEvent(_ id: String, _ attempt: Int, _ event: FetchEvent) {
+        guard let i = index(id), records[i].job.attempt == attempt, records[i].job.state == .downloading else { return }
         switch event {
         case let .note(stage, text):
             note(i, stage, text)
@@ -267,19 +386,25 @@ public actor Pipeline {
             records[i].job.place = place
         case let .files(files):
             records[i].job.files = files
+        case let .landed(name):
+            if records[i].job.stream == true { landed(id, name) }
         }
         save()
     }
 
-    private func fetchFailed(_ id: String, _ error: Error) async {
+    private func fetchFailed(_ id: String, _ attempt: Int, _ error: Error) async {
+        guard record(id)?.job.attempt == attempt else { return }
         busy.remove(id)
         fetches[id] = nil
+        fetchStarted[id] = nil
         await next(id, because: (error as? FetchFailure)?.reason ?? error.localizedDescription, rejected: false)
     }
 
-    private func fetched(_ id: String) {
+    private func fetched(_ id: String, _ attempt: Int) {
+        guard record(id)?.job.attempt == attempt else { return }
         busy.remove(id)
         fetches[id] = nil
+        fetchStarted[id] = nil
         guard let i = index(id), records[i].job.state == .downloading else { return }
         records[i].job.state = .verifying
         records[i].job.progress = nil
@@ -288,7 +413,7 @@ public actor Pipeline {
         records[i].job.eta = nil
         save()
         log("job \(id): fetched, checking")
-        launchCheck(id)
+        if records[i].job.stream == true { resumeStreamChecks(id) } else { launchCheck(id) }
     }
 
     // MARK: Checking
@@ -300,8 +425,11 @@ public actor Pipeline {
         let audio = Self.audioFiles(in: folder(id))
         records[i].job.checks = audio.map { Job.TrackCheck(name: $0.lastPathComponent, state: "waiting") }
         note(i, "check", "Checking \(audio.count) \(audio.count == 1 ? "track" : "tracks"), one at a time: decode the first two minutes, "
-            + "average the spectrum, look for a cliff. An MP3 turned into FLAC still has the cutoff the MP3 encoder made.")
+            + "average the spectrum, look for a cliff. An MP3 turned into FLAC still has the cutoff the MP3 encoder made."
+            + (songCheck != nil ? " Then listen to each: is it the song its tags say? (AcoustID, by its sound.)" : ""))
+        if let songCheckOff { note(i, "check", "Not checking the songs are what they say: \(songCheckOff).") }
         save()
+        let candidate = records[i].offer.candidate, songCheck = songCheck
         Task.detached(priority: .utility) {
             var verdict: Verdict = audio.isEmpty ? .unplayable : .lossy
             for (n, file) in audio.enumerated() {
@@ -312,8 +440,31 @@ public actor Pipeline {
                 await self.trackChecked(id, n, track, report)
                 if track.severity > verdict.severity { verdict = track }
                 if verdict == .unplayable { break }
+                // A copy already failing the spectrum check isn't worth listening to.
+                if !verdict.isRejected, let songCheck {
+                    let heard = await songCheck.hear(file, claimed: .of(file, tags: Self.tags(file), requested: candidate))
+                    await self.trackHeard(id, n, heard)
+                }
             }
             await self.checked(id, verdict)
+        }
+    }
+
+    /// What a track sounds like, against what it says it is.
+    private func trackHeard(_ id: String, _ n: Int, _ heard: Job.Heard) {
+        guard let i = index(id), n < (records[i].job.checks?.count ?? 0), let name = records[i].job.checks?[n].name else { return }
+        records[i].job.checks?[n].heard = heard
+        if let line = Self.explain(heard) { note(i, "check", "\(name): \(line)") }
+    }
+
+    /// What listening found, for the request's story. Nothing for a song that's what it says.
+    static func explain(_ heard: Job.Heard) -> String? {
+        let what = [heard.title, heard.artist].compactMap { $0 }.joined(separator: " by ")
+        switch heard.state {
+        case Job.Heard.other: return "tagged \(heard.tagged ?? "as another song"), but it sounds like \(what): the same artist, another song. Mislabelled; it stays."
+        case Job.Heard.different: return "tagged \(heard.tagged ?? "as one song"), but it's \(what)."
+        case Job.Heard.unknown: return "AcoustID doesn't know this recording, so there's nothing to compare."
+        default: return nil
         }
     }
 
@@ -345,7 +496,12 @@ public actor Pipeline {
         records[i].job.checks?[n].verdict = verdict
         records[i].job.checks?[n].levels = report.levels
         records[i].job.checks?[n].sampleRate = report.sampleRate > 0 ? report.sampleRate : nil
-        let why: String = switch verdict {
+        note(i, "check", "\(name): \(Self.explain(verdict, report))")
+    }
+
+    /// What a track's check found, in words for the request's story.
+    static func explain(_ verdict: Verdict, _ report: Verifier.Report) -> String {
+        switch verdict {
         case .lossless: "the highs fade out gradually, with no cliff anywhere below \(AudioFormat.khz(min(report.sampleRate / 2, 48000))) kHz. Really lossless."
         case let .transcode(khz): "everything above \(AudioFormat.khz(khz * 1000)) kHz drops off a cliff into a flat floor. That's the cutoff an \(Verifier.likelySource(khz)) encoder leaves: a fake."
         case .upsampled: "nothing at all above 25 kHz. A CD master saved at a hi-res rate: real, but not hi-res."
@@ -353,7 +509,6 @@ public actor Pipeline {
         case .lossy: "MP3/AAC on purpose. It plays fine; there's no lossless claim to check."
         default: verdict.label
         }
-        note(i, "check", "\(name): \(why)")
     }
 
     private func checked(_ id: String, _ verdict: Verdict) async {
@@ -363,18 +518,201 @@ public actor Pipeline {
         for n in records[i].job.checks?.indices ?? 0 ..< 0 where records[i].job.checks?[n].state != "done" {
             records[i].job.checks?[n].state = "skipped"
         }
-        log("job \(id): \(verdict.label)")
-        if verdict.isRejected {
+        let misheard = verdict.isRejected ? nil : SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
+        log("job \(id): \(verdict.label)\(misheard.map { ", but \($0)" } ?? "")")
+        if verdict.isRejected || misheard != nil {
             let user = records[i].job.user, auth = auth
             Task { await auth.count(user, .rejected) }
             try? FileManager.default.removeItem(at: folder(id))
-            await next(id, because: verdict.label, rejected: true)
+            await next(id, because: misheard ?? verdict.label, rejected: true)
             return
         }
-        note(i, "check", "Passed: \(verdict.label). The worst track decides for the whole album.")
+        let heard = (records[i].job.checks ?? []).compactMap(\.heard)
+        let same = heard.filter { $0.state == Job.Heard.same }.count
+        note(i, "check", "Passed: \(verdict.label). The worst track decides for the whole album."
+            + (heard.isEmpty ? "" : " \(same) of \(heard.count) \(heard.count == 1 ? "song" : "songs") heard to be what \(heard.count == 1 ? "it says" : "they say")."))
         records[i].job.state = .finishing
         save()
         launchFinish(id)
+    }
+
+    // MARK: Play now
+
+    /// A track of a play-now request is in its folder: check it next.
+    private func landed(_ id: String, _ name: String) {
+        guard let i = index(id), AudioFiles.playable.contains(URL(fileURLWithPath: name).pathExtension.lowercased()) else { return }
+        // Picked up again after a restart: already checked, or already waiting.
+        if records[i].job.checks?.contains(where: { $0.name == name && $0.state == "done" }) == true { return }
+        if streamQueue[id]?.contains(name) == true { return }
+        streamQueue[id, default: []].append(name)
+        if records[i].job.checks?.contains(where: { $0.name == name }) != true {
+            records[i].job.checks = (records[i].job.checks ?? []) + [Job.TrackCheck(name: name, state: "waiting")]
+        }
+        runStreamChecks(id)
+    }
+
+    /// The fetch is done (or the server restarted mid-check): check whatever hasn't been, then decide.
+    private func resumeStreamChecks(_ id: String) {
+        guard !streamCheckers.contains(id), let i = index(id) else { return }
+        let done = Set((records[i].job.checks ?? []).filter { $0.state == "done" }.map(\.name))
+        for file in Self.audioFiles(in: folder(id)) where !done.contains(file.lastPathComponent) {
+            landed(id, file.lastPathComponent)
+        }
+        decideSoon(id)
+    }
+
+    /// Once no checker is running: `busy` meanwhile, so the loop doesn't ask twice.
+    private func decideSoon(_ id: String) {
+        guard !busy.contains(id), !streamCheckers.contains(id) else { return }
+        busy.insert(id)
+        Task { await self.decideStream(id) }
+    }
+
+    /// One checker per request, taking the tracks in the order they landed. `attempt` ties it to one copy: a copy
+    /// thrown out mid-check can't mark the next one's tracks.
+    private func runStreamChecks(_ id: String) {
+        guard !streamCheckers.contains(id), let attempt = record(id)?.job.attempt else { return }
+        streamCheckers.insert(id)
+        let dir = folder(id)
+        Task.detached(priority: .userInitiated) {
+            while let name = await self.nextStreamTrack(id, attempt: attempt) {
+                let file = dir.appending(path: name)
+                let lossless = Self.isLossless(file)
+                let report = await Verifier.inspect(file, lossless: lossless)
+                let verdict = Self.verdict(report.result, lossless: lossless)
+                var heard: Job.Heard?
+                if !verdict.isRejected, let songCheck = await self.songCheck, let candidate = await self.record(id)?.offer.candidate {
+                    heard = await songCheck.hear(file, claimed: .of(file, tags: Self.tags(file), requested: candidate))
+                }
+                guard await self.streamTrackChecked(id, attempt: attempt, name, verdict, report, heard: heard) else { break }
+            }
+            await self.streamCheckerDone(id)
+        }
+    }
+
+    private func nextStreamTrack(_ id: String, attempt: Int) -> String? {
+        guard let i = index(id), records[i].job.attempt == attempt, [.downloading, .verifying].contains(records[i].job.state),
+              var queue = streamQueue[id], !queue.isEmpty else { return nil }
+        let name = queue.removeFirst()
+        streamQueue[id] = queue
+        if let n = records[i].job.checks?.firstIndex(where: { $0.name == name }) { records[i].job.checks?[n].state = "checking" }
+        return name
+    }
+
+    private func streamCheckerDone(_ id: String) {
+        streamCheckers.remove(id)
+        guard let r = record(id) else { return }
+        if streamQueue[id]?.isEmpty == false {
+            runStreamChecks(id) // more landed while the last one was being checked
+        } else if r.job.state == .verifying {
+            decideSoon(id)
+        }
+    }
+
+    /// Records a track's check. Passed: offered to the phone at once. Failed: the whole copy goes (the worst track
+    /// decides, as for any request) and the next one is tried. Returns whether to go on checking this copy.
+    private func streamTrackChecked(_ id: String, attempt: Int, _ name: String, _ verdict: Verdict, _ report: Verifier.Report,
+                                    heard: Job.Heard? = nil) async -> Bool {
+        guard let i = index(id), records[i].job.attempt == attempt, [.downloading, .verifying].contains(records[i].job.state),
+              let n = records[i].job.checks?.firstIndex(where: { $0.name == name }) else { return false }
+        records[i].job.checks?[n].state = "done"
+        records[i].job.checks?[n].verdict = verdict
+        records[i].job.checks?[n].levels = report.levels
+        records[i].job.checks?[n].sampleRate = report.sampleRate > 0 ? report.sampleRate : nil
+        records[i].job.checks?[n].heard = heard
+        note(i, "check", "\(name): \(Self.explain(verdict, report))")
+        if let heard, let line = Self.explain(heard) { note(i, "check", "\(name): \(line)") }
+        let misheard = verdict.isRejected ? nil : SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
+        if verdict.isRejected || misheard != nil {
+            records[i].job.verdict = verdict
+            let r = records[i]
+            fetches[id]?.cancel()
+            fetches[id] = nil
+            fetchStarted[id] = nil
+            busy.remove(id)
+            streamQueue[id] = nil
+            if r.job.state == .downloading { await sources[r.offer.candidate.source]?.cancel(r.offer) }
+            let user = r.job.user, auth = auth
+            Task { await auth.count(user, .rejected) }
+            log("job \(id): \(name) is \(misheard ?? verdict.label), dropping this copy")
+            await next(id, because: misheard ?? verdict.label, rejected: true)
+            save()
+            return false
+        }
+        await offer(id, attempt: attempt, name)
+        save()
+        return true
+    }
+
+    /// A checked track, out to the phone: on the shelf (so `v1/catalog/tracks/{id}` serves it) and in `Job.playable`.
+    /// Ids are tied to the copy, so a later copy's file of the same name never passes for one the phone has cached.
+    private func offer(_ id: String, attempt: Int, _ name: String) async {
+        guard let r = record(id) else { return }
+        let file = folder(id).appending(path: name)
+        let size = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        guard let t = LibrarySource.readTrack(file, size: size) else { return }
+        let candidate = r.offer.candidate, album = candidate.kind == .album
+        let albumID = stableID("a", "stream|\(id)|\(attempt)")
+        let trackID = stableID("t", "stream|\(id)|\(attempt)|\(name)")
+        await shelf.add(track: trackID, file: file, album: albumID, folder: album ? folder(id) : nil,
+                        user: r.job.user ?? "", keep: r.keep ?? true)
+        // The record may have moved on while the shelf was busy.
+        guard let i = index(id), records[i].job.attempt == attempt else { return }
+        var detail = records[i].job.playable ?? CatalogAlbumDetail(
+            album: CatalogAlbum(id: albumID, title: album ? (t.album ?? candidate.title) : (t.album ?? t.title),
+                                artist: album ? (t.albumArtist ?? t.artist ?? candidate.artist) : (t.artist ?? candidate.artist),
+                                year: candidate.year, songs: 0, seconds: 0, bytes: 0, hasCover: false),
+            tracks: [])
+        guard !detail.tracks.contains(where: { $0.id == trackID }) else { return }
+        detail.tracks.append(CatalogTrack(id: trackID, title: t.title, artist: t.artist ?? detail.album.artist, number: t.number,
+                                          seconds: t.seconds, bytes: t.bytes, format: t.format, file: name))
+        detail.tracks.sort { ($0.number ?? .max, $0.file) < ($1.number ?? .max, $1.file) }
+        detail.album.songs = detail.tracks.count
+        detail.album.seconds = detail.tracks.reduce(0) { $0 + $1.seconds }
+        detail.album.bytes = detail.tracks.reduce(0) { $0 + $1.bytes }
+        let formats = Set(detail.tracks.map(\.format.short))
+        detail.album.format = formats.count == 1 ? formats.first : nil
+        records[i].job.playable = detail
+        if detail.tracks.count == 1 { note(i, "send", "\(t.title) is ready to play: the phone streams it while the rest arrive.") }
+    }
+
+    /// Every track is in and checked: the worst decides, as for any request.
+    private func decideStream(_ id: String) async {
+        guard let i = index(id), records[i].job.state == .verifying, !streamCheckers.contains(id) else {
+            busy.remove(id)
+            return
+        }
+        let verdicts = (records[i].job.checks ?? []).compactMap(\.verdict)
+        let verdict = verdicts.max { $0.severity < $1.severity } ?? .unplayable
+        await checked(id, verdict)
+    }
+
+    /// A play-now request is done: its files are filed on the server, where the shelf keeps serving them. Kept: the
+    /// library (or users/<name>), as a delivery would be. Not kept, or from a library already here: music/stream,
+    /// for a week after it was last played.
+    private func file(_ id: String, _ item: InboxItem) async {
+        guard let i = index(id) else { return }
+        let r = records[i]
+        let archives = sources[r.offer.candidate.source]?.archivesDeliveries ?? true
+        let kept = archives && r.keep != false
+        let target = kept
+            ? archiveFolder(for: item, owners: await auth.isOwner(r.job.user), user: r.job.user)
+            : streamRoot.appending(path: "\(fileSafe(r.job.user ?? "unknown"))/\(id)")
+        let source = folder(id)
+        // Songs is shared: a different song that happens to have the same file name stays, and keeps its own id.
+        let renamed = Self.move(source, into: target, keepOthers: item.kind != .album)
+        await shelf.moved(from: source, to: target, renamed: renamed, coverHere: item.kind == .album)
+        guard let i = index(id) else { return }
+        records[i].job.state = .delivered
+        records[i].finished = Date().timeIntervalSince1970
+        let place = target.path.hasPrefix(config.music.path + "/") ? String(target.path.dropFirst(config.music.path.count + 1)) : target.lastPathComponent
+        note(i, "done", kept
+            ? "Played from search, and kept: it's in \(place) on the server now, so it plays from there next time."
+            : archives ? "Played from search. Not kept: it waits in \(place) until a week after it was last played, then goes."
+                : "Played from search. The originals stay where they were.")
+        save()
+        if kept { filed() }
+        log("job \(id): played, filed in \(place)")
     }
 
     // MARK: Finishing
@@ -449,19 +787,23 @@ public actor Pipeline {
         return FFmpeg.probe(url)?.format.short
     }
 
-    private func finished(_ id: String, _ item: InboxItem, notes: [String]) {
+    private func finished(_ id: String, _ item: InboxItem, notes: [String]) async {
         busy.remove(id)
         guard let i = index(id), records[i].job.state == .finishing else { return }
         for text in notes { note(i, "cover", text) }
         var item = item
         item.verdict = records[i].job.verdict ?? .lossless
         item.playlist = records[i].job.playlist
+        item.replaces = records[i].job.replaces
+        if records[i].job.stream == true { return await file(id, item) }
         records[i].item = item
         records[i].job.state = .ready
         let size = ByteCountFormatter.string(fromByteCount: item.files.reduce(0) { $0 + $1.bytes }, countStyle: .file)
         note(i, "send", "Ready. The phone fetches the \(item.files.count) files (\(size)) the next time it looks, and puts them in Music/\(item.kind == .album ? fileSafe(item.title) : "Songs").")
         save()
         log("job \(id): ready, \(item.files.count) files")
+        let job = records[i].job
+        Task { await notifier.ready(job, item) }
     }
 
     // MARK: Retrying
@@ -470,6 +812,11 @@ public actor Pipeline {
     private func next(_ id: String, because reason: String, rejected: Bool) async {
         guard let r = record(id) else { return }
         if !rejected { await sources[r.offer.candidate.source]?.cancel(r.offer) }
+        if r.job.stream == true {
+            // The tracks already offered from this copy go with it; the phone keeps the ones it has.
+            streamQueue[id] = nil
+            await shelf.forget(folder(id))
+        }
         try? FileManager.default.removeItem(at: folder(id))
         guard let i = index(id) else { return }
         records[i].job.reason = reason
@@ -489,6 +836,7 @@ public actor Pipeline {
             records[i].job.verdict = nil
             records[i].job.files = nil
             records[i].job.checks = nil
+            records[i].job.playable = nil
             records[i].job.state = .queued
             note(i, "retry", "\(reason). \(rejected ? "Deleted it" : "Gave up on it"), and trying copy \(records[i].job.attempt) of up to \(Job.maxAttempts), from \(sourceName(alternate)) (\(alternate.candidate.label)).")
             log("job \(id): \(reason). Trying copy \(records[i].job.attempt)")
@@ -497,6 +845,9 @@ public actor Pipeline {
             records[i].finished = Date().timeIntervalSince1970
             note(i, "fail", "\(reason). " + (records[i].alternates.isEmpty ? "No other copies left to try." : "That was the last of \(Job.maxAttempts) tries."))
             log("job \(id): \(reason). Giving up")
+            let job = records[i].job
+            // Someone pressing ▶ is in the app, watching it.
+            if job.stream != true { Task { await notifier.failed(job, reason: reason) } }
         }
         save()
     }
@@ -532,12 +883,14 @@ public actor Pipeline {
     private func record(_ id: String) -> Record? { index(id).map { records[$0] } }
     private func save() { store.save(records) }
 
-    /// Finished jobs stay listed for a week, then go.
+    /// Finished jobs stay listed for a week, then go. Play-now songs that weren't kept go a week after their last play.
     private func prune() {
         let cutoff = Date().timeIntervalSince1970 - 7 * 86400
         let before = records.count
         records.removeAll { ($0.finished ?? .infinity) < cutoff }
         if records.count != before { save() }
+        let shelf = shelf, root = streamRoot
+        Task { await shelf.sweep(streamRoot: root) }
     }
 
     static func audioFiles(in dir: URL) -> [URL] {

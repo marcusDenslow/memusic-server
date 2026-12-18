@@ -1,0 +1,13 @@
+# Reaching meMusic Server from the internet through a Cloudflare Tunnel: no ports to open on the router. setup.sh adds
+# this to COMPOSE_FILE when you pick it. In Cloudflare, the tunnel's public hostname points at http://memusic:8484.
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: memusic-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      memusic:
+        condition: service_started

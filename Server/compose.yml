@@ -1,7 +1,9 @@
-# meMusic Server and its sources. Run ./setup.sh once (it writes .env, including which sources to run), then:
+# meMusic Server. Run ./setup.sh once (it writes .env), then:
 #   docker compose up -d --build
-# Sources that need a container of their own (soulseek → slskd) sit behind a profile, and setup.sh turns the
-# profile on in .env (COMPOSE_PROFILES) when you choose that source.
+#
+# Source plugins each bring a compose file of their own, which adds their containers and tells the server where they
+# are (MEMUSIC_PLUGIN_<ID>). setup.sh lists the plugins it finds and puts the chosen ones in COMPOSE_FILE in .env, so
+# a plain `docker compose` runs them too. Ways in from the internet (tunnel.yml, https.yml) are added the same way.
 name: memusic
 
 services:
@@ -20,46 +22,17 @@ services:
       MEMUSIC_INCOMING: /music/incoming
       MEMUSIC_REVIEW_CODE: ${MEMUSIC_REVIEW_CODE:-}
       MEMUSIC_SPOTIFY_CLIENT_ID: ${MEMUSIC_SPOTIFY_CLIENT_ID:-}
-      # The library source: your own music, mounted read-only below. Empty = off.
+      MEMUSIC_SITE_URL: ${MEMUSIC_SITE_URL:-https://memusic.pages.dev}
+      # The built-in source: your own music, mounted read-only below. Empty = off.
       MEMUSIC_LIBRARY_PATHS: ${MEMUSIC_LIBRARY_PATHS:-}
-      # The soulseek source: off unless setup.sh chose it.
-      SLSKD_URL: http://slskd:5030
-      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      # Plugins not started by a compose file of their own: "id=http://host:8485,…". Usually empty.
+      MEMUSIC_PLUGINS: ${MEMUSIC_PLUGINS:-}
+      MEMUSIC_PLUGIN_KEY: ${MEMUSIC_PLUGIN_KEY:-}
+      # The song check: each download's sound looked up in AcoustID, to catch an album that isn't what it says.
+      MEMUSIC_ACOUSTID_KEY: ${MEMUSIC_ACOUSTID_KEY:-}
+      MEMUSIC_ACOUSTID_APP: ${MEMUSIC_ACOUSTID_APP:-}
       TZ: ${TZ:-UTC}
     volumes:
       - ./data/config:/config # tokens, requests
-      - ./data/music:/music # incoming/, inbox/ (checked), library/ (delivered)
+      - ./data/music:/music # incoming/, inbox/ (checked), library/ (delivered); plugins mount it at the same path
       - ${LIBRARY_DIR:-./data/no-library}:/sources/library:ro
-    depends_on:
-      slskd:
-        condition: service_started
-        required: false # only there with the soulseek profile
-
-  slskd:
-    profiles: [soulseek]
-    image: slskd/slskd:0.26.2
-    container_name: memusic-slskd
-    restart: unless-stopped
-    # Every peer that answers a search is a connection, and one broad search can open ~1,000 at once. Some Docker
-    # setups pass containers a limit of 4096 open files; overlapping searches then hit it, and slskd crashes
-    # ("OutOfMemoryException" while starting a thread) or sticks in "Disconnecting".
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-    # Its web UI and API stay inside this compose network: only memusic talks to it.
-    ports:
-      - "50300:50300" # Soulseek peers connecting in. Optional; forward it on the router for faster downloads.
-    environment:
-      SLSKD_SLSK_USERNAME: ${SOULSEEK_USERNAME:-}
-      SLSKD_SLSK_PASSWORD: ${SOULSEEK_PASSWORD:-}
-      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
-      SLSKD_DOWNLOADS_DIR: /music/incoming
-      SLSKD_INCOMPLETE_DIR: /app/incomplete
-      SLSKD_NO_HTTPS: "true"
-      SLSKD_REMOTE_CONFIGURATION: "false"
-      SLSKD_NO_VERSION_CHECK: "true"
-      TZ: ${TZ:-UTC}
-    volumes:
-      - ./data/slskd:/app
-      - ./data/music:/music

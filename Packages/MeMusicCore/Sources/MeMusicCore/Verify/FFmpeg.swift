@@ -71,6 +71,15 @@ public enum FFmpeg {
                      bitRate: (stream.bit_rate ?? parsed.format?.bit_rate).flatMap(Int.init), tags: tags)
     }
 
+    // MARK: Pictures
+
+    /// The picture embedded in a file (MP3, M4A…), as stored: usually JPEG or PNG. nil when it has none.
+    public static func picture(_ url: URL) -> Data? {
+        let out = run("ffmpeg", ["-v", "error", "-i", url.path, "-an", "-map", "0:v:0", "-c:v", "copy", "-frames:v", "1",
+                                 "-f", "image2pipe", "-"])
+        return out.status == 0 && !out.data.isEmpty ? out.data : nil
+    }
+
     // MARK: Running
 
     struct Output {

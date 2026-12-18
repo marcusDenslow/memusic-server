@@ -4,9 +4,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import MemusicServer
-import MemusicSoulseek
 import MeMusicCore
-import SoulseekKit
 
 @main
 struct Memusic: AsyncParsableCommand {
@@ -14,29 +12,29 @@ struct Memusic: AsyncParsableCommand {
         commandName: "memusic",
         abstract: "meMusic Server: search for music from your iPhone, fetch it at home, check it's really lossless, deliver it.",
         version: MemusicServer.version,
-        subcommands: [Serve.self, Pair.self, Users.self, Devices.self, Search.self, Get.self, Jobs.self, Inbox.self, Cancel.self,
-                      Verify.self, Status.self]
+        subcommands: [Serve.self, Pair.self, Users.self, Devices.self, Backups.self, Search.self, Get.self, Jobs.self, Inbox.self,
+                      Cancel.self, Verify.self, Status.self]
     )
 }
 
 // MARK: - Daemon
 
 struct Serve: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Run the server (what Docker runs). Settings come from MEMUSIC_* and SLSKD_* environment variables.")
+    static let configuration = CommandConfiguration(abstract: "Run the server (what Docker runs). Settings come from MEMUSIC_* environment variables.")
 
     func run() async throws {
         let config = ServerConfig.fromEnvironment()
         try await MemusicServer.run(config, sources: Self.sources(config))
     }
 
-    /// The sources this server has, from its settings. A new plugin gets one line here.
+    /// The sources this server has, from its settings: the built-in music folder, then each plugin.
     static func sources(_ config: ServerConfig) -> [any Source] {
         var sources: [any Source] = []
         if !config.libraryPaths.isEmpty {
             sources.append(LibrarySource(roots: config.libraryPaths, cache: config.data.appending(path: "library-index.json")))
         }
-        if let key = config.slskdKey, let url = config.slskdURL {
-            sources.append(SoulseekSource(slskd: Slskd(url: url, key: key), incoming: config.incoming))
+        for plugin in config.plugins {
+            sources.append(RemoteSource(id: plugin.id, url: plugin.url, key: config.pluginKey))
         }
         return sources
     }
@@ -132,8 +130,17 @@ struct Pair: AsyncParsableCommand {
     @Option(help: "Give that user this priority: higher goes first at the sources.") var priority: Int?
     @Option(help: "Make an invite link to send instead, good for this many days (1–30). Its code is long, so it's only usable as the link.")
     var days: Int?
+    @Flag(help: "Don't draw the QR code.") var noQR = false
 
     struct Body: Encodable { let user: String?; let priority: Int?; let days: Int? }
+
+    /// The link as a QR code, for the iPhone's camera (or meMusic's Scan): only on a terminal, never into a log.
+    func showQR(_ link: String, _ caption: String) {
+        guard !noQR, isatty(STDOUT_FILENO) != 0, let qr = QRCode(link) else { return }
+        print(caption + "\n")
+        print(qr.terminal(), terminator: "")
+        print("")
+    }
 
     func run() async throws {
         let code: PairCode = try await connection.client.post("v1/admin/pair", Body(user: user, priority: priority, days: days))
@@ -143,24 +150,29 @@ struct Pair: AsyncParsableCommand {
               Invite\(user.map { " for \($0)" } ?? "")   (works once, for \(days) day\(days == 1 ? "" : "s"))
 
             """)
-            if let web = code.urls.first(where: { $0.hasPrefix("https://") }) {
+            if let web = code.invite {
                 print("""
-                Text them this link. It opens a page whose button connects meMusic by itself:
+                Text them this link. It opens meMusic and connects it by itself (or a page with a button that does,
+                and the App Store if they don't have meMusic yet):
 
-                  \(web)/invite#\(code.code)
+                  \(web)
 
                 Or, opened straight on an iPhone with meMusic (Notes, AirDrop; Messages won't make it tappable):
 
                   \(code.link)
 
+                You can also make invites from your iPhone: Settings → Servers → this server → Invite someone.
+
                 """)
+                showQR(web, "Or have them point their camera at this:")
             } else {
                 print("""
                 Open this on their iPhone (Notes, AirDrop; Messages won't make it tappable). It pairs by itself:
 
                   \(code.link)
 
-                Tip: with an https:// address first in MEMUSIC_URLS, this prints a web link you can text instead.
+                Tip: with an https:// address first in MEMUSIC_URLS (./setup.sh can set one up), or MEMUSIC_SITE_URL set,
+                this prints a web link you can text instead.
 
                 """)
             }
@@ -179,6 +191,7 @@ struct Pair: AsyncParsableCommand {
         } else {
             print("Address: \(code.urls.joined(separator: "  or  "))")
             print("Or open this link on the iPhone (AirDrop / Notes / Messages), which fills in both:\n  \(code.link)\n")
+            showQR(code.link, "Or scan this with the iPhone's camera, or in meMusic's pairing sheet (Scan):")
         }
     }
 }
@@ -212,7 +225,7 @@ struct Users: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Who uses this server, their priority, and how much each has asked of it.",
         discussion: """
-        Higher priority goes first everywhere: Soulseek searches, download slots, playlist imports. People typing go \
+        Higher priority goes first everywhere: searches at sources with limits, download slots, playlist imports. People typing go \
         before imports either way, and the top-priority user's own requests get an extra download slot, so they start \
         at once. Users of the same priority take turns.
         """)
@@ -240,6 +253,32 @@ struct Users: AsyncParsableCommand {
             let seen = u.usage.lastActive.map { Date(timeIntervalSince1970: $0).formatted(.relative(presentation: .named)) } ?? "never"
             let phones = u.devices.isEmpty ? "no phone yet" : u.devices.joined(separator: ", ")
             print("\(Table.pad(u.name + (u.owner ? " ★" : ""), 14))  \(Table.pad(String(u.priority), 4, right: true))  \(Table.pad(String(u.usage.searches), 8, right: true))  \(Table.pad(String(u.usage.requests), 8, right: true))  \(Table.pad(String(u.usage.delivered), 9, right: true))  \(Table.pad(ByteCountFormatter.string(fromByteCount: u.usage.bytes, countStyle: .file), 9, right: true))  \(Table.pad(String(u.usage.rejected), 5, right: true))  \(seen) · \(phones)")
+        }
+    }
+}
+
+struct Backups: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Phones' backups on this server: whose, how big, from when.",
+                                                    discussion: "Phones back themselves up from Settings → Backup. Each file is stored once per user, however many backups have it.")
+    @OptionGroup var connection: Connection
+
+    struct Store: Decodable {
+        struct Summary: Decodable { let device: String; let made: Double; let songs: Int; let files: Int; let bytes: Int64 }
+        let user: String
+        let stored: Int64
+        let backups: [Summary]
+    }
+
+    func run() async throws {
+        let stores: [Store] = try await connection.client.get("v1/admin/backups")
+        guard stores.contains(where: { !$0.backups.isEmpty }) else { print("No backups yet. Phones make them from Settings → Backup."); return }
+        let size = { (b: Int64) in ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+        for store in stores where !store.backups.isEmpty {
+            print("\(store.user)  ·  \(size(store.stored)) on disk")
+            for b in store.backups {
+                let when = Date(timeIntervalSince1970: b.made).formatted(.relative(presentation: .named))
+                print("  \(Table.pad(b.device, 24))  \(Table.pad(b.songs == 1 ? "1 song" : "\(b.songs) songs", 12, right: true))  \(Table.pad(size(b.bytes), 9, right: true))  \(when)")
+            }
         }
     }
 }
@@ -379,7 +418,7 @@ struct Jobs: AsyncParsableCommand {
         let state: String = switch job.state {
         case .queued: job.attempt > 1 ? "queued (copy \(job.attempt))" : "queued"
         case .downloading:
-            if let place = job.place { "waiting, #\(place) in the sharer's queue" } else {
+            if let place = job.place { "waiting, #\(place) in line at the source" } else {
                 "downloading \(Int((job.progress ?? 0) * 100))%"
                     + (job.speed.map { " · \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file))/s" } ?? "")
                     + (job.eta.map { " · ~\(Int(($0 / 60).rounded(.up))) min left" } ?? "")
@@ -438,6 +477,9 @@ struct Status: AsyncParsableCommand {
         if info.sources.isEmpty { print("No sources set up: run setup.sh and choose at least one.") }
         for source in info.status ?? [] {
             print("\(source.ready ? "✓" : "✗") \(source.name)\(source.detail.map { ": \($0)" } ?? "")")
+        }
+        if let check = info.songCheck {
+            print(check == "on" ? "✓ Song check: on (AcoustID hears each download)" : "✗ Song check: off, \(check)")
         }
         if let jobs = try? await client.get("v1/jobs", as: [Job].self) {
             let active = jobs.filter(\.isActive).count, ready = jobs.filter { $0.state == .ready }.count

@@ -1,6 +1,5 @@
 import Foundation
 @testable import MeMusicCore
-import SoulseekKit
 import Testing
 
 // MARK: Names
@@ -20,49 +19,6 @@ func folderNames(raw: String, artist: String?, album: String, year: String?) {
     #expect(Names.song("10-no_doubt-dont_speak.flac", folderArtist: nil) == ("No Doubt", "Dont Speak"))
     #expect(Names.song("03 - Cherry-coloured Funk.flac", folderArtist: "Cocteau Twins") == ("Cocteau Twins", "Cherry-coloured Funk"))
     #expect(Names.song("Cocteau Twins - Iceblink Luck.flac", folderArtist: nil) == ("Cocteau Twins", "Iceblink Luck"))
-}
-
-// MARK: Ranking
-
-#if canImport(Darwin)
-/// PeerPath.ext reimplements NSString.pathExtension (not on Linux); keep them in step.
-@Test(arguments: ["a.flac", ".flac", "a.", "a..flac", "a.b c", "x.mp3 ", "a.b.", "Song (live).FLAC", "a.\u{301}",
-                  "noext", "a.tar.gz", "a.b\tc", "a.b\u{00A0}c", "@@music\\Artist\\Album\\01 - Song.Flac"])
-func extensionMatchesNSString(_ name: String) {
-    #expect(PeerPath.ext(name) == (PeerPath.name(name) as NSString).pathExtension.lowercased())
-}
-#endif
-
-private func file(_ name: String, mb: Double, seconds: Int?, bitRate: Int? = nil, depth: Int? = nil, rate: Int? = nil) -> PeerFile {
-    PeerFile(filename: name, size: Int64(mb * 1_000_000), bitRate: bitRate, bitDepth: depth, sampleRate: rate,
-             length: seconds, isVariableBitRate: nil)
-}
-
-@Test func quality() {
-    let cd = Ranking.quality(of: file("a\\01.flac", mb: 30, seconds: 240, depth: 16, rate: 44100))
-    #expect(cd.tier == 4 && cd.label == "FLAC 16/44.1" && !cd.suspicious)
-    // 7 MB for four minutes is ~230 kbps: no room for lossless.
-    let fake = Ranking.quality(of: file("a\\01.flac", mb: 7, seconds: 240))
-    #expect(fake.suspicious && fake.tier == 1)
-    #expect(Ranking.quality(of: file("a\\01.mp3", mb: 9.6, seconds: 240, bitRate: 320)).label == "MP3 320")
-    #expect(Ranking.quality(of: file("a\\01.m4a", mb: 25, seconds: 240)).codec == "ALAC")
-    #expect(Ranking.quality(of: file("a\\01.m4a", mb: 8, seconds: 240)).label == "AAC 256")
-}
-
-@Test func rankPrefersRealLosslessAndGroupsAlbums() {
-    let tracks = (1 ... 10).map { i in (i, String(format: "%02d", i)) }
-    let real = PeerResponse(username: "slow", files: tracks.map { file("@@m\\Cocteau Twins\\Heaven or Las Vegas\\\($0.1) - Song \($0.0).flac", mb: 30, seconds: 220) },
-                            hasFreeUploadSlot: false, queueLength: 20, uploadSpeed: 500_000)
-    let fake = PeerResponse(username: "fast", files: tracks.map { file("@@m\\Cocteau Twins - Heaven or Las Vegas\\\($0.1) - Song \($0.0).flac", mb: 6, seconds: 220) },
-                            hasFreeUploadSlot: true, queueLength: 0, uploadSpeed: 9_000_000)
-    let junk = PeerResponse(username: "x", files: [file("@@m\\A\\B\\01.ape", mb: 30, seconds: 220)],
-                            hasFreeUploadSlot: true, queueLength: 0, uploadSpeed: 1)
-    let (songs, albums) = Ranking.rank([fake, real, junk], query: "heaven or las vegas")
-    #expect(albums.count == 2)
-    #expect(albums.first?.source.username == "slow") // a whole format tier beats a free slot and speed
-    #expect(albums.first?.artist == "Cocteau Twins" && albums.first?.name == "Heaven or Las Vegas")
-    #expect(albums.last?.quality.suspicious == true)
-    #expect(songs.count <= 8 && !songs.contains { $0.file.filename.hasSuffix(".ape") })
 }
 
 // MARK: M3U
@@ -120,7 +76,7 @@ private func track(_ id: String, _ title: String?, _ artist: String?, _ seconds:
 
 @Test func candidateFromDocSample() throws {
     let json = """
-    { "id": "c_8f2", "source": "soulseek", "kind": "album", "title": "Heaven or Las Vegas", "artist": "Cocteau Twins",
+    { "id": "c_8f2", "source": "folder", "kind": "album", "title": "Heaven or Las Vegas", "artist": "Cocteau Twins",
       "files": 10, "bytes": 297000000, "seconds": 2240, "format": "FLAC", "bitDepth": 16, "sampleRate": 44100,
       "bitrate": null, "tier": 0, "flags": ["coverIncluded", "somethingNewer"],
       "availability": { "freeSlot": true, "queue": 0, "speed": 4200000 } }
@@ -191,3 +147,31 @@ private func spectrum(rate: Double, _ level: (Double) -> Float) -> [Float] {
     #expect(await Verifier.check(url, lossless: true) == .unplayable)
 }
 #endif
+
+// MARK: Loudness
+
+@Test func replayGainTags() throws {
+    let l = try #require(Loudness.parse(["replaygain_track_gain": "-6.54 dB", "REPLAYGAIN_TRACK_PEAK": "0.988525",
+                                         "REPLAYGAIN_ALBUM_GAIN": "+1,20 dB", "REPLAYGAIN_ALBUM_PEAK": "1.000000"]))
+    #expect(l.trackGain == -6.54)
+    #expect(l.trackPeak == 0.988525)
+    #expect(l.albumGain == 1.2)
+    #expect(l.albumPeak == 1)
+    // Opus-style R128: Q7.8 against -23 LUFS, five dB below ReplayGain's reference.
+    #expect(Loudness.parse(["R128_TRACK_GAIN": "-1536"])?.trackGain == -1)
+    #expect(Loudness.parse(["TITLE": "x"]) == nil)
+    #expect(Loudness.parse(["REPLAYGAIN_TRACK_GAIN": "loud"]) == nil)
+}
+
+@Test func soundCheck() throws {
+    // 0x1F40 = 8000: eight times "leave it alone", so about 9 dB down.
+    let l = try #require(Loudness.soundCheck(" 00001F40 00001F40 00003C2E 00003C2E 00024CA8 00024CA8 00007FFF 00007FFF 00024CA8 00024CA8"))
+    #expect(abs((l.trackGain ?? 0) + 9.03) < 0.01)
+    #expect(l.trackPeak.map { abs($0 - 1) < 0.001 } == true)
+}
+
+@Test func loudnessMerges() {
+    let tags = Loudness(trackGain: -3)
+    let server = Loudness(trackGain: -5, albumGain: -4)
+    #expect(tags.merged(with: server) == Loudness(trackGain: -3, albumGain: -4))
+}

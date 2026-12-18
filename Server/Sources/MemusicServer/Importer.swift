@@ -8,7 +8,7 @@ import MeMusicCore
 /// Imports belong to users and take turns a song at a time: the highest-priority user's first, users of the same
 /// priority alternating. Their searches queue as background work (`Requester.background`), behind people searching.
 public actor Importer {
-    struct Record: Codable {
+    struct Record: Codable, Sendable {
         var status: ImportStatus
         var quality: ImportQuality
         var tracks: [ImportTrack]
@@ -65,6 +65,25 @@ public actor Importer {
         log("import “\(request.playlist)” for \(user): \(request.tracks.count) songs, \(request.quality.rawValue)")
         work()
         return status
+    }
+
+    /// A person's playlists as their imports make them: one per playlist name (several imports into it are one, the
+    /// newest's songs in its order, then any only an older one had), newest first.
+    func playlists(for user: String) -> [ServerPlaylists.Wanted] {
+        let mine = records.filter { $0.user == user }.sorted { ($0.created ?? 0) > ($1.created ?? 0) }
+        var order: [String] = [], byName: [String: (name: String, tracks: [ImportTrack], updated: Double)] = [:]
+        for r in mine {
+            let key = r.status.playlist.lowercased()
+            if var entry = byName[key] {
+                let have = Set(entry.tracks.map { ServerPlaylists.key($0.title) + "|" + $0.artist.lowercased() })
+                entry.tracks += r.tracks.filter { !have.contains(ServerPlaylists.key($0.title) + "|" + $0.artist.lowercased()) }
+                byName[key] = entry
+            } else {
+                order.append(key)
+                byName[key] = (r.status.playlist, r.tracks, r.created ?? 0)
+            }
+        }
+        return order.compactMap { byName[$0].map { ServerPlaylists.Wanted(name: $0.name, tracks: $0.tracks, updated: $0.updated) } }
     }
 
     /// Imports, newest first, without the song lists.
@@ -174,7 +193,7 @@ public actor Importer {
         }
     }
 
-    /// "artist title" first. Some names are blocked on Soulseek (a search with "deftones" in it comes back empty), so
+    /// "artist title" first. Some sources block some names (a search with "deftones" in it can come back empty), so
     /// then the title alone, then title and album: without the artist in the words, a match must show the artist in
     /// its folder or file names. Title and length must agree either way; the quality preset picks among the rest.
     private func match(_ track: ImportTrack, quality: ImportQuality) async -> (offer: Offer, alternates: [Offer])? {
@@ -226,7 +245,7 @@ public actor Importer {
         }
     }
 
-    /// "Song - Remastered 2011", "Song (feat. X)", "Song - Radio Edit" → "Song": what sharers' file names say.
+    /// "Song - Remastered 2011", "Song (feat. X)", "Song - Radio Edit" → "Song": what file names tend to say.
     static func bareTitle(_ title: String) -> String {
         var t = title
         if let dash = t.range(of: " - ") { t = String(t[..<dash.lowerBound]) }
@@ -235,7 +254,7 @@ public actor Importer {
         return t.trimmingCharacters(in: .whitespaces)
     }
 
-    /// What a Soulseek search can match: no apostrophes ("Don't" → "Dont", as file names write it), no brackets or
+    /// What a file-name search can match: no apostrophes ("Don't" → "Dont", as file names write it), no brackets or
     /// other punctuation.
     static func searchable(_ s: String) -> String {
         s.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "\u{2019}", with: "")
@@ -269,6 +288,29 @@ public actor Importer {
         records.remove(at: i)
         store.save(records)
         return true
+    }
+
+    /// Everyone with an import: whose playlists there are.
+    func users() -> Set<String> { Set(records.compactMap(\.user)) }
+
+    /// Takes away one of a person's playlists (`ServerPlaylists.id`): the imports behind it, every one into that name.
+    /// Its songs stay where they are. Returns them, to put back.
+    func takePlaylist(_ id: String, user: String) -> [Record] {
+        let taken = records.filter { $0.user == user && ServerPlaylists.id(user, $0.status.playlist) == id }
+        guard !taken.isEmpty else { return [] }
+        let ids = Set(taken.map(\.status.id))
+        records.removeAll { ids.contains($0.status.id) }
+        store.save(records)
+        log("playlist “\(taken[0].status.playlist)” deleted by \(user)")
+        return taken
+    }
+
+    /// A deleted playlist's imports, back as they were.
+    func putBack(_ taken: [Record]) {
+        let have = Set(records.map(\.status.id))
+        records += taken.filter { !have.contains($0.status.id) }
+        records.sort { ($0.created ?? 0) < ($1.created ?? 0) }
+        store.save(records)
     }
 
     /// "Artist A, Artist B" → "Artist A".

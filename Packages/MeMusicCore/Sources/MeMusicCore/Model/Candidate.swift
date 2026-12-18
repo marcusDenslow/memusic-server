@@ -1,9 +1,9 @@
 import Foundation
 
-/// One search result as the phone receives it: text only, already ranked by the server. Which Soulseek user shares
-/// it stays on the server; `id` is enough to ask for it.
+/// One search result as the phone receives it: text only, already ranked by the server. Where exactly it comes from
+/// stays on the server (the plugin's payload); `id` is enough to ask for it.
 ///
-///     { "id": "c_8f2…", "source": "soulseek", "kind": "album",
+///     { "id": "c_8f2…", "source": "folder", "kind": "album",
 ///       "title": "Heaven or Las Vegas", "artist": "Cocteau Twins",
 ///       "files": 10, "bytes": 297000000, "seconds": 2240,
 ///       "format": "FLAC", "bitDepth": 16, "sampleRate": 44100,
@@ -40,7 +40,7 @@ public struct Candidate: Codable, Hashable, Identifiable, Sendable {
     }
 
     public var id: String
-    /// The plugin it came from: "soulseek", "folder", "lidarr".
+    /// The source it came from: "library" (the built-in folder) or a plugin's id ("lidarr").
     public var source: String
     public var kind: Kind
     public var title: String
@@ -52,7 +52,7 @@ public struct Candidate: Codable, Hashable, Identifiable, Sendable {
     public var format: String
     public var bitDepth: Int?
     public var sampleRate: Int?
-    /// Lossy only, in kbps: the effective one (size × 8 ÷ length), which a sharer can't misreport.
+    /// Lossy only, in kbps: the effective one (size × 8 ÷ length), which a source can't misreport.
     public var bitrate: Int?
     /// 0 lossless · 1 MP3 320 / AAC 256+ · 2 MP3 V0–256 · 3 lower, or a likely fake. That's `4 − Quality.tier`:
     /// the API counts up from the best so a new tier can be added at the bottom without renumbering.
