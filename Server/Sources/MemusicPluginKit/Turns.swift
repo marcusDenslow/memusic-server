@@ -52,8 +52,10 @@ public actor RateGate {
     private var lastTurn: [String: Date] = [:]
     private var serial = 0
     private var wake: Task<Void, Never>?
+    private let clock: @Sendable () -> Date
 
-    public init(limit: Int, per window: TimeInterval, reserve: Int) {
+    public init(limit: Int, per window: TimeInterval, reserve: Int, clock: @escaping @Sendable () -> Date = { .now }) {
+        self.clock = clock
         self.limit = limit
         self.window = window
         self.reserve = min(reserve, limit - 1)
@@ -76,7 +78,7 @@ public actor RateGate {
     }
 
     private func prune() {
-        let cutoff = Date().addingTimeInterval(-window)
+        let cutoff = clock().addingTimeInterval(-window)
         granted.removeAll { $0 < cutoff }
     }
 
@@ -87,18 +89,19 @@ public actor RateGate {
             let room = w.who.background ? limit - reserve : limit
             guard granted.count < room else {
                 // Full: come back when the oldest one leaves the window.
-                let at = (granted.first ?? .now).addingTimeInterval(window + 0.2)
+                let at = (granted.first ?? clock()).addingTimeInterval(window + 0.2)
                 wake?.cancel()
                 wake = Task {
-                    try? await Task.sleep(for: .seconds(max(0.2, at.timeIntervalSinceNow)))
+                    try? await Task.sleep(for: .seconds(max(0.2, at.timeIntervalSince(self.clock()))))
                     guard !Task.isCancelled else { return }
                     self.dispatch()
                 }
                 return
             }
             waiting.remove(at: best)
-            granted.append(.now)
-            lastTurn[w.who.user] = .now
+            let now = clock()
+            granted.append(now)
+            lastTurn[w.who.user] = now
             w.continuation.resume()
         }
     }

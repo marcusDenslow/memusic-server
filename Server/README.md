@@ -93,8 +93,8 @@ Pair their phone for a user of their own:
 memusic pair --user ola
 ```
 
-Each user sees only their own requests, inbox and playlist imports. What they get is archived in
-`data/music/users/<name>/`, not your library. Your library is still searched for them, though: an album you already
+Each user sees only their own requests, inbox and playlist imports, unless they choose to share more (see *Friends*).
+What they get is archived in `data/music/users/<name>/`, not your library. Your library is still searched for them, though: an album you already
 have is copied to them straight from disk, with no download.
 
 Everyone shares the server's sources, and a source with a limit (searches per minute, say) shares it out. Here is
@@ -110,6 +110,7 @@ who goes first:
 ```bash
 memusic users                     # everyone: priority, searches, requests, delivered, fakes caught
 memusic users ola --priority 5    # move someone up or down
+memusic users ola --remove        # take them off: phones unpaired, their name stays taken
 memusic devices --unpair iPhone --user ola
 ```
 
@@ -117,6 +118,71 @@ memusic devices --unpair iPhone --user ola
 
 Everyone's downloads go through your sources' accounts and your internet connection, so what they download is your
 legal responsibility too.
+
+### Friends
+
+People on the server can let each other see what they're playing. It's off for everyone, you included, until they turn
+it on for themselves in the app, and it goes both ways: only people who are in see anyone. Each picks what to share:
+
+- **What they play:** what's on now, and their last ten plays.
+- **Their music:** what the server got for them joins everyone's catalogue to play, and albums say who brought them
+  ("brought here by Anna"). Only the person whose music it is can delete it, not even you from your iPhone. Your
+  library is in everyone's catalogue already, so for you it's only the name. What someone played from search and didn't
+  keep is never shared.
+- **Their requests:** what's on its way or couldn't be found, for the others to +1. You see how many want each one,
+  under everyone's requests. Where a copy comes from is never shown, and playlist imports aren't shared.
+
+Everyone who's in can also pick one album they want the others to hear, with a line on why. In a private session nothing
+is told, and a song heard offline during one isn't told afterwards either. Two people hidden from each other see nothing
+of one another. Switching something off deletes what the server kept for it, and removing someone from the server
+deletes all of it, except what they had already sent: that stays with whoever got it. It's kept in `data/config/`, with
+the notes and voices people send each other. As the server's owner you can open all of that, so tell your friends.
+
+They can also send each other songs, albums, playlists and mixtapes, share playlists, and listen together. Whoever is
+sent a song can play it: one the server has is linked for them and takes no extra space, and one it hasn't got is sent by
+the sender's phone. Those are in `data/music/lent/`, up to 50 GB for each person, and go 30 days after they were last
+played. Phones can't send any while the disk has less than 5 GB free.
+
+### Joining from your Wi-Fi
+
+With `MEMUSIC_JOIN` on (`./setup.sh` asks), a new phone on your Wi-Fi finds the server in meMusic (Add a server),
+and its owner types a name and asks to join:
+
+- `ask`: you let each one in. On your iPhone it pops up (meMusic open, or playing in the background: a notification
+  with Let in on it; closed: ntfy, if you have it on), and Settings → Servers → **Manage** lists who's asking. On the
+  server: `memusic joins approve <name>` (`memusic joins` lists who's waiting, `deny` turns one away). A request
+  lapses after 15 minutes.
+- `open`: they're in at once. Only for a server nothing from the internet reaches (`MEMUSIC_PUBLIC=1`, "only my Wi-Fi
+  and Tailscale" in setup.sh); anywhere else the server says so when it starts and asks you instead.
+
+Each joiner is a new user, never a phone added to someone who's already there (a name that's taken gets "pick
+another"), at priority `MEMUSIC_JOIN_PRIORITY` (-1: behind you at 10 and invited people at 0), with no more say than
+anyone invited. Only a caller with a private address (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, loopback)
+may ask; Tailscale addresses don't count, and nor does anything that came through a proxy (`X-Forwarded-For`,
+`X-Real-IP`, `Forwarded` or `Cf-Connecting-Ip`), which is how the Cloudflare tunnel, Caddy and the nginx config below
+are kept out. At most five requests a minute, and five waiting at once.
+
+Manage (Settings → Servers, your phone as the owner) also switches joining off, ask or open: that's kept on the
+server (`data/config/join.json`) over `MEMUSIC_JOIN` until you change it again.
+
+### The server from your phone
+
+Settings → Servers → **Manage** (the owner's phones only): everyone on the server with their priority, phones and
+what they've asked for (change a priority, unpair a phone, remove someone), joining, what's downloading for everyone
+(stop it), and each source's state. Removing someone unpairs their phones and takes them off the list; what they got
+stays filed under their name, which is why nobody joining can take it. Inviting the name again brings them back.
+
+The pencil on someone's page changes the name everyone sees, yours included ("owner" until you do). It's only what's
+shown: folders and commands (`memusic pair --user …`) keep the name they were invited with.
+
+### How long music stays
+
+Music the server files stays until someone deletes it. To have it tidy up after itself, set a limit on the server page
+(Settings → Servers → Manage → Delete music after) or with `memusic retention 90`, in days. It covers what the server
+filed itself, the library and each person's own folder, and never your own music folders (`MEMUSIC_LIBRARY_PATHS`).
+An album goes once its newest file is older than the limit, loose songs one by one, and songs a playlist on the server
+still uses stay. Before anything goes straight away, both say what and ask. Deleted music sits in the server's trash
+for a week. `memusic retention forever` switches it off again.
 
 ### Invites and reaching it from the internet
 
@@ -128,7 +194,8 @@ memusic pair --user ola --days 7    # prints the link to send
 ```
 
 Tapping the link pairs their phone by itself. Its code is long (about 120 bits) and works once, so it can safely last
-days on a public address. A plain `memusic pair` makes the 6-digit, 10-minute kind for typing in. With
+days on a public address. Tapping it again says the code is wrong, also for whoever is already in: they only have to
+open meMusic. A plain `memusic pair` makes the 6-digit, 10-minute kind for typing in. With
 `MEMUSIC_SITE_URL` set (the meMusic website), the link goes through its join page, which opens meMusic straight away
 or sends someone without it to the App Store; otherwise it's this server's own `/invite` page.
 
@@ -140,6 +207,11 @@ Someone not on your Tailscale needs a public https address. `./setup.sh` asks ho
 | Your own domain | DNS pointing here, ports 80 and 443 forwarded | Caddy, which gets and renews the certificate (https.yml) |
 | Tailscale Funnel | Tailscale (not Headscale) on this machine: `tailscale funnel --bg 8484` | nothing extra |
 | Your own reverse proxy | below | nothing extra |
+
+Don't use a temporary Cloudflare address (`cloudflared tunnel --url …`, ending in `trycloudflare.com`) for more than
+trying it out: it changes whenever that tunnel restarts, and can stop by itself. Invites you've sent and phones that
+paired through it then can't reach the server any more. If it has changed, put the new address first in `MEMUSIC_URLS`
+in `.env`, run `docker compose up -d`, and send new invites.
 
 The public address goes first in `MEMUSIC_URLS` (the phone uses the first that answers), and invites carry only it.
 Without a token the server answers only its name and version, the invite page and pairing (five wrong codes a minute
@@ -169,6 +241,12 @@ What this exposes: without a token, only the server's name and version and the p
 wrong codes are logged with the address). Everything else needs a token, and a token only reaches its own user's
 requests. Remove someone with `memusic devices --unpair "<name>" --user <user>`, which takes effect at once.
 
+### Importing from Spotify
+
+Optional: `./setup.sh` asks for the Client ID of an app you make at developer.spotify.com/dashboard, and says how. Your
+Spotify account needs Premium, and Spotify lets such an app have five users besides you. Add each person's Spotify email
+under User Management there before they connect: anyone else can log in, but the import fails.
+
 ## The command line
 
 Everything the app does, from a terminal on the server:
@@ -184,6 +262,8 @@ memusic inbox                         # checked and waiting for the phone
 memusic cancel <job>                  # stop one and delete what it downloaded
 memusic devices                       # paired phones (--unpair "<name>" [--user <name>])
 memusic users                         # who uses the server, their priority and usage
+memusic joins                         # who's asking to join from the Wi-Fi (approve NAME / deny NAME)
+memusic retention 90                  # delete music 90 days after it comes (forever: keep it, the default)
 memusic backups                       # phones' backups: whose, how big, from when
 memusic verify *.flac                 # check files yourself, the same way downloads are checked
 ```
@@ -215,26 +295,33 @@ import don't notify one by one.
 | Path | What |
 |---|---|
 | `.env` | your settings, and each plugin's |
-| `data/config/` | users (`users.json`), paired devices, requests (`jobs.json`), the server's own token |
+| `data/config/` | users (`users.json`), paired devices, requests (`jobs.json`), what people share (`social.json`), who brought which album (`brought.json`), the server's own token |
 | `data/music/incoming/` | plugins' downloads, while they arrive |
 | `data/music/inbox/` | checked, waiting for the phone |
 | `data/music/library/` | everything delivered to you, one folder per album, plus `Songs/` |
 | `data/music/users/<name>/` | the same for each other user |
+| `data/music/lent/<name>/` | what friends have sent them, for as long as they play it |
 | `data/music/backups/<user>/` | phones' backups: `blobs/` (each file once) and `phones/` (one list per phone) |
 | `data/<plugin>/`, `data/caddy/` | a plugin's own state; Caddy's certificates |
 
 ## Updating
 
 ```bash
+cp -a data/config "data/config.$(date +%F)"
 git pull && ./setup.sh --keep && docker compose up -d --build
 ```
 
 `./setup.sh --keep` asks nothing: it rewrites `.env` from your answers, adding whatever a new version needs. Coming
 from 0.3, where a source was built into the server, it moves you onto that source's plugin with the same settings;
-run it once before `docker compose up`, or the server starts without it.
+run it once before `docker compose up`, or the server starts without it. Coming from 0.5, nothing has to be set:
+joining from the Wi-Fi is new and stays off until you run `./setup.sh` and switch it on.
 
 The libraries are downloaded once and cached, so an update only recompiles: about 3½ minutes on a 4-core machine
 (the very first build is about 7).
+
+`data/config` is everything but the music, and phones' backups don't cover it: keep a copy. To go back to the version
+before, `docker compose down`, check out that version, put the copy back as `data/config` and run
+`docker compose up -d --build`.
 
 ## The song check (recommended)
 
@@ -329,14 +416,27 @@ iPhone, so it's rejected too.
 
 ## API
 
-JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, except `GET /v1/info` and
-`POST /v1/pair`.
+JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, except `GET /v1/info`,
+`POST /v1/pair` and the `/v1/join` calls.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/v1/info` | name and version; with a token, each source's state, features, and whether you're the owner |
+| GET | `/v1/info` | name and version; with a token, each source's state, features, and whether you're the owner; without one, from the Wi-Fi, `join` (`ask` or `open`) when joining is on |
 | POST | `/v1/pair` | `{ code, device }` → `{ token, name }` |
 | POST | `/v1/invites` | the owner only: `{ user, days }` → the invite (`invite` is the link to send) |
+| POST | `/v1/join` | no token, from the Wi-Fi only: `{ user, device }` → `{ status: "joined", token, name, urls }` or `{ status: "waiting", id, secret }` |
+| GET | `/v1/join/{id}?secret=…&wait=25` | waits up to `wait` seconds for an answer: `waiting`, `approved` (with `token`, once), `denied` or `expired` |
+| DELETE | `/v1/join/{id}?secret=…` | the phone gives up asking |
+| GET | `/v1/joins` | the owner only: who's waiting to join |
+| POST | `/v1/joins/{id}/approve`, `/v1/joins/{id}/deny` | the owner only: let them in, or don't |
+| GET | `/v1/owner/users` | the owner only: everyone, with their phones (an `id` each, never the token) and usage |
+| PUT / DELETE | `/v1/owner/users/{name}` | the owner only: `{ priority }`, or take them off the server |
+| PUT | `/v1/owner/users/{name}/called` | the owner only: `{ called }`, the name everyone sees; none for their own again |
+| DELETE | `/v1/owner/devices/{id}` | the owner only: unpair one phone |
+| GET / DELETE | `/v1/owner/jobs`, `/v1/owner/jobs/{id}` | the owner only: everyone's requests; stop one |
+| GET | `/v1/owner/imports` | the owner only: everyone's playlist imports, with whose each is |
+| GET / PUT | `/v1/owner/join` | the owner only: `{ mode }` off, ask or open, kept on the server over `MEMUSIC_JOIN` |
+| GET / PUT | `/v1/owner/retention` | the owner only: `{ days }`, or null to keep music for good; `GET ?days=N` says what N would delete now |
 | POST | `/v1/searches` | `{ query }` → results so far, with an `id` |
 | GET | `/v1/searches/{id}` | the whole ranked list so far; `done` once nobody else is answering |
 | POST | `/v1/jobs` | `{ candidate, playlist? }` → the job |
@@ -353,5 +453,10 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 | PUT | `/v1/backups/{id}` | a phone's manifest (`{ device, made, files: [{ path, hash, size }] }`); 409 while files are missing |
 | GET | `/v1/backups/{id}` | that manifest |
 | DELETE | `/v1/backups/{id}` | delete a backup |
+| GET | `/v1/social` | what the caller may see of the others: who's in, what they play, picks, shared requests; only their own settings until they're in |
+| PUT | `/v1/social/settings` | `{ on, activity, music, requests, paused, hidden, gifts, taste }` → the same as `GET /v1/social`, after the change |
+| POST | `/v1/social/listens` | `{ state, title, artist?, album?, seconds?, at, track? }`, `state` being `playing` (at the start, and every minute while it plays), `stopped` or `played`; 204 whether it's kept or dropped |
+| PUT / DELETE | `/v1/social/pick` | `{ album, note? }`: the caller's pick, or take it down; 403 for someone who isn't in |
+| PUT / DELETE | `/v1/social/requests/{id}/vote` | +1 someone else's request, or take it back; 403 for someone who isn't in |
 | GET / PUT | `/v1/me/notify` | `{ ntfy }`: the caller's ntfy topic, or null |
 | POST | `/v1/me/notify/test` | send a test notification there |

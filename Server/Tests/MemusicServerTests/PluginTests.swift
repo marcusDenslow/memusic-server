@@ -68,8 +68,9 @@ import Testing
     static func withPlugin(_ source: FakeSource, key: String? = nil, clientKey: String? = nil,
                            _ body: (RemoteSource) async throws -> Void) async throws {
         let port = AsyncStream<Int>.makeStream()
-        let host = Task { try await PluginHost.run(source, port: 0, key: key) { port.continuation.yield($0) } }
-        defer { host.cancel() }
+        // Never stopped, it goes when the tests are done: stopping a server just as a connection comes in can bring the
+        // whole process down (https://github.com/hummingbird-project/hummingbird/issues/939).
+        Task { try await PluginHost.run(source, port: 0, key: key) { port.continuation.yield($0) } }
         var bound = 0
         for await p in port.stream { bound = p; break }
         try await body(RemoteSource(id: "fake", url: URL(string: "http://127.0.0.1:\(bound)")!, key: clientKey ?? key))
@@ -143,6 +144,26 @@ import Testing
             await #expect(throws: CancellationError.self) { try await fetch.value }
             await remote.cancel(offer)
             #expect(await source.cancelled == ["s"])
+        }
+    }
+
+    /// On Linux about one finished search in forty used to bring the whole server down (`URLSession.answer(to:)`).
+    @Test func manySearchesLeaveTheServerStanding() async throws {
+        try await Self.withPlugin(FakeSource()) { remote in
+            for round in 0 ..< 8 {
+                try await withThrowingTaskGroup(of: Int.self) { group in
+                    for i in 0 ..< 5 {
+                        group.addTask {
+                            var last = 0
+                            for try await results in remote.search("noise \(round) \(i)") { last = results.offers.count }
+                            return last
+                        }
+                    }
+                    for try await found in group { #expect(found == 2) }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(await remote.status().ready)
         }
     }
 

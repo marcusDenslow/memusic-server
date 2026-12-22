@@ -40,7 +40,7 @@ public enum CoverFetcher {
         req.setValue(agent, forHTTPHeaderField: "User-Agent")
         for attempt in 0 ..< 4 {
             if attempt > 0 { try? await Task.sleep(for: .seconds(1.5 * Double(attempt))) }
-            guard let (data, response) = try? await URLSession.shared.data(for: req) else { continue }
+            guard let (data, response) = try? await URLSession.shared.answer(to: req) else { continue }
             switch (response as? HTTPURLResponse)?.statusCode {
             case 200: return data
             case 503, 429: continue

@@ -141,6 +141,28 @@ case "$exposure" in
 esac
 public_url="${public_url%/}"
 
+# Joining from the Wi-Fi: a new phone finds the server in meMusic (Add a server) and asks to be a user of its own.
+echo
+echo "Phones on your Wi-Fi can ask to join this server from meMusic. Each becomes a new user of its own, behind"
+echo "everyone else in line, with no say over the server."
+echo "  off   nobody can ask: invites only (memusic pair --user NAME --days 7)"
+echo "  ask   you let each one in, from your iPhone or with: memusic joins approve NAME"
+if [ "$exposure" = 1 ]; then
+	echo "  open  anyone on your Wi-Fi is in at once"
+	join_choices="off / ask / open"
+else
+	echo "  (open, letting anyone in at once, is only for a server the internet can't reach)"
+	join_choices="off / ask"
+fi
+join="$(ask MEMUSIC_JOIN "Let phones on your Wi-Fi join? $join_choices" "off")"
+join="$(printf '%s' "$join" | tr '[:upper:]' '[:lower:]')"
+case "$join" in
+off | ask) ;;
+open) if [ "$exposure" != 1 ]; then echo "Open joining is only for a server the internet can't reach: using ask."; join=ask; fi ;;
+*) echo "That's not off, ask or open: leaving it off."; join=off ;;
+esac
+join_priority="$(get MEMUSIC_JOIN_PRIORITY)"
+
 # Addresses the phone can use: the public one first (invites send only that), then Tailscale, then the LAN.
 guess=""
 ts="$(ip -4 -o addr show tailscale0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
@@ -200,6 +222,8 @@ COMPOSE_FILE='$compose_files'
 MEMUSIC_NAME='$name'
 MEMUSIC_URLS='$urls'
 MEMUSIC_PUBLIC='$exposure'
+MEMUSIC_JOIN='$join'
+MEMUSIC_JOIN_PRIORITY='${join_priority:--1}'
 MEMUSIC_PUBLIC_URL='$public_url'
 MEMUSIC_DOMAIN='$domain'
 CLOUDFLARE_TUNNEL_TOKEN='$tunnel_token'
@@ -224,6 +248,7 @@ echo "Saved to $(pwd)/.env."
 echo "Sources: ${library_dir:+your music folder}${library_dir:+${plugins_on:+, }}$plugins_on"
 echo "Song check: $song_check"
 [ -n "$public_url" ] && echo "From the internet: $public_url"
+echo "Joining from the Wi-Fi: $join"
 echo "Next:"
 echo "  docker compose up -d --build        # the first build takes a few minutes"
 echo "  docker compose exec memusic memusic status"

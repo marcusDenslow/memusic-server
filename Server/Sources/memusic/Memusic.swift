@@ -12,7 +12,7 @@ struct Memusic: AsyncParsableCommand {
         commandName: "memusic",
         abstract: "meMusic Server: search for music from your iPhone, fetch it at home, check it's really lossless, deliver it.",
         version: MemusicServer.version,
-        subcommands: [Serve.self, Pair.self, Users.self, Devices.self, Backups.self, Search.self, Get.self, Jobs.self, Inbox.self,
+        subcommands: [Serve.self, Pair.self, Users.self, Devices.self, Joins.self, Retention.self, Backups.self, Search.self, Get.self, Jobs.self, Inbox.self,
                       Cancel.self, Verify.self, Status.self]
     )
 }
@@ -221,6 +221,90 @@ struct Devices: AsyncParsableCommand {
     }
 }
 
+struct Joins: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "People on your Wi-Fi asking to join: list them, let one in, or turn one away.",
+        discussion: """
+        With MEMUSIC_JOIN=ask, a phone on the server's own Wi-Fi can ask to join from meMusic (Add a server). Each \
+        becomes a new user at MEMUSIC_JOIN_PRIORITY (-1), and a request waits 15 minutes. The owner's phone can answer \
+        too: Settings → Servers → Join requests.
+        """)
+    @OptionGroup var connection: Connection
+    @Argument(help: "approve or deny.") var action: Action?
+    @Argument(help: "The name they asked for.") var name: String?
+
+    enum Action: String, ExpressibleByArgument { case approve, deny }
+
+    func run() async throws {
+        let client = try connection.client
+        let pending: [JoinPending] = try await client.get("v1/joins")
+        guard let action else {
+            if pending.isEmpty { print("Nobody's asking to join."); return }
+            for p in pending {
+                let asked = Date(timeIntervalSince1970: p.created).formatted(.relative(presentation: .named))
+                let left = max(0, Int(((p.expires - Date().timeIntervalSince1970) / 60).rounded(.up)))
+                print("\(Table.pad(p.user, 16))  \(Table.pad(p.device, 24))  \(Table.pad(p.address, 16))  asked \(asked), \(left) min left")
+            }
+            print("\nLet one in: memusic joins approve NAME   ·   Turn one away: memusic joins deny NAME")
+            return
+        }
+        guard let name else { throw ValidationError("Say who: memusic joins \(action.rawValue) NAME") }
+        guard let request = pending.first(where: { $0.user.lowercased() == name.lowercased() }) else {
+            throw ValidationError(pending.isEmpty ? "Nobody's asking to join." : "Nobody called \(name) is asking. Waiting: \(pending.map(\.user).joined(separator: ", ")).")
+        }
+        _ = try await client.send("POST", "v1/joins/\(request.id)/\(action.rawValue)", body: Optional<Int>.none)
+        print(action == .approve ? "Let \(request.user) in. Their phone connects by itself in a few seconds." : "Turned \(request.user) away.")
+    }
+}
+
+struct Retention: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "How long music stays on the server: for good (the default), or so many days after it came.",
+        discussion: """
+        Covers what the server filed itself (its library and each person's own folder), never your own music folders \
+        (MEMUSIC_LIBRARY_PATHS). An album goes once its newest file is older than that, loose songs one by one, and \
+        songs a playlist on the server still needs stay. What goes sits in the server's trash for a week first.
+
+          memusic retention            what it's set to
+          memusic retention 90         delete music 90 days after it comes (shows what goes now; add --yes to do it)
+          memusic retention forever    keep everything
+        """)
+    @OptionGroup var connection: Connection
+    @Argument(help: "A number of days, or forever.") var setting: String?
+    @Flag(help: "Do it, even if it deletes music straight away.") var yes = false
+
+    struct Body: Encodable { let days: Int? }
+
+    func run() async throws {
+        let client = try connection.client
+        let size = { (b: Int64) in ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+        guard let setting else {
+            let now: RetentionSetting = try await client.get("v1/owner/retention")
+            print(now.days.map { "Music is deleted \($0) days after it comes." } ?? "Music is kept for good.")
+            return
+        }
+        if setting.lowercased() == "forever" {
+            _ = try await client.send("PUT", "v1/owner/retention", body: Body(days: nil))
+            print("Music is kept for good.")
+            return
+        }
+        guard let days = Int(setting), (7 ... 3650).contains(days) else {
+            throw ValidationError("Say a number of days (7 to 3650), or forever.")
+        }
+        let preview: RetentionSetting = try await client.get("v1/owner/retention?days=\(days)")
+        let goes = preview.albums + preview.songs
+        if goes > 0, !yes {
+            print("""
+            Music older than \(days) days goes straight away: \(preview.albums == 1 ? "1 album" : "\(preview.albums) albums") and \(preview.songs == 1 ? "1 song" : "\(preview.songs) songs"), \(size(preview.bytes)).
+            It sits in the server's trash for a week first. Run it again with --yes to go ahead.
+            """)
+            return
+        }
+        _ = try await client.send("PUT", "v1/owner/retention", body: Body(days: days))
+        print("Music is deleted \(days) days after it comes." + (goes > 0 ? " \(goes) went to the trash just now." : ""))
+    }
+}
+
 struct Users: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Who uses this server, their priority, and how much each has asked of it.",
@@ -230,8 +314,10 @@ struct Users: AsyncParsableCommand {
         at once. Users of the same priority take turns.
         """)
     @OptionGroup var connection: Connection
-    @Argument(help: "A user, to change their priority.") var name: String?
+    @Argument(help: "A user, to change their priority or remove them.") var name: String?
     @Option(help: "Their new priority.") var priority: Int?
+    @Flag(help: "Take them off the server: their phones are unpaired. What they got stays, and their name can't be joined with; inviting it again brings them back.")
+    var remove = false
 
     struct User: Decodable {
         struct Usage: Decodable { let searches: Int; let requests: Int; let delivered: Int; let bytes: Int64; let rejected: Int; let lastActive: Double? }
@@ -240,8 +326,14 @@ struct Users: AsyncParsableCommand {
 
     func run() async throws {
         let client = try connection.client
+        if let name, remove {
+            // Escaped on the way: the address is built with appending(path:).
+            try await client.delete("v1/owner/users/\(name)")
+            print("Removed \(name). Their phones are unpaired.")
+            return
+        }
         if let name {
-            guard let priority else { throw ValidationError("Say the new priority: memusic users \(name) --priority 5") }
+            guard let priority else { throw ValidationError("Say the new priority: memusic users \(name) --priority 5, or --remove") }
             struct Body: Encodable { let priority: Int }
             _ = try await client.send("PUT", "v1/admin/users/\(name)", body: Body(priority: priority))
             print("\(name): priority \(priority).")

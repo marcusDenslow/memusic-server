@@ -22,6 +22,11 @@ import Foundation
 ///     MEMUSIC_ACOUSTID_KEY  your AcoustID API key (acoustid.org/api-key): checks each downloaded song is the song it
 ///                           says it is, by its sound (SongCheck). Needed from 2027; unset = no song check then
 ///     MEMUSIC_ACOUSTID_APP  the application's AcoustID key, when it isn't built in (SongCheck.builtInAppKey)
+///     MEMUSIC_JOIN          may a phone on the server's own Wi-Fi make itself a user (Joins)? off (default), ask (the
+///                           owner lets each one in), open (in at once; only with MEMUSIC_PUBLIC=1, else it's ask)
+///     MEMUSIC_JOIN_PRIORITY the priority people who joined get: -1 (the owner has 10, invited people 0)
+///     MEMUSIC_PUBLIC        how the internet reaches it, setup.sh's answer: 1 = it doesn't (only the Wi-Fi and
+///                           Tailscale), 2 Cloudflare Tunnel, 3 Caddy, 4 Tailscale Funnel, 5 another reverse proxy
 public struct ServerConfig: Sendable {
     public var data: URL
     public var music: URL
@@ -45,9 +50,29 @@ public struct ServerConfig: Sendable {
     public var acoustIDUser: String?
     /// MEMUSIC_ACOUSTID_URL: AcoustID's lookup address, for a mirror or a test; normally unset.
     public var acoustIDURL: URL?
+    /// MEMUSIC_JOIN, as set. `joinMode` is what it comes to.
+    public var join: JoinMode = .off
+    /// MEMUSIC_JOIN_PRIORITY.
+    public var joinPriority: Int = -1
+    /// MEMUSIC_PUBLIC: "1" when nothing from the internet reaches the server; nil on a plain install that never ran
+    /// setup.sh.
+    public var exposure: String?
+
+    public enum JoinMode: String, Sendable { case off, ask, open }
+
+    /// Open joining only where nothing from the internet can reach the server: anywhere else, the owner asks first.
+    public var joinMode: JoinMode { effective(join) }
+
+    /// What a chosen mode comes to on this server.
+    public func effective(_ chosen: JoinMode) -> JoinMode { chosen == .open && !openAllowed ? .ask : chosen }
+
+    /// MEMUSIC_PUBLIC=1: nothing from the internet reaches the server.
+    public var openAllowed: Bool { exposure == "1" }
 
     public var inbox: URL { music.appending(path: "inbox") }
     public var library: URL { music.appending(path: "library") }
+    /// What friends have lent each other (`Lending`).
+    public var lent: URL { music.appending(path: "lent") }
 
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> ServerConfig {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -73,7 +98,10 @@ public struct ServerConfig: Sendable {
             acoustIDApp: (env["MEMUSIC_ACOUSTID_APP"].flatMap { $0.isEmpty ? nil : $0 } ?? SongCheck.builtInAppKey)
                 .trimmingCharacters(in: .whitespaces).nilIfEmpty,
             acoustIDUser: env["MEMUSIC_ACOUSTID_KEY"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
-            acoustIDURL: env["MEMUSIC_ACOUSTID_URL"].flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil }
+            acoustIDURL: env["MEMUSIC_ACOUSTID_URL"].flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil },
+            join: env["MEMUSIC_JOIN"].flatMap { JoinMode(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) } ?? .off,
+            joinPriority: env["MEMUSIC_JOIN_PRIORITY"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? -1,
+            exposure: env["MEMUSIC_PUBLIC"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty
         )
     }
 
@@ -101,43 +129,4 @@ public struct ServerConfig: Sendable {
 
 extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
-}
-
-/// A Codable value kept in one JSON file, written atomically.
-struct JSONFile<Value: Codable> {
-    let url: URL
-
-    func load() -> Value? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Value.self, from: data)
-    }
-
-    func save(_ value: Value) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-}
-
-/// One line to stdout, which is where `docker logs` looks.
-func log(_ text: String) {
-    let stamp = Date().formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day().time(includingFractionalSeconds: false))
-    // Straight to the file descriptor: no buffer to flush, and nothing shared to race on.
-    FileHandle.standardOutput.write(Data("\(stamp) \(text)\n".utf8))
-}
-
-/// A random string from an unambiguous alphabet.
-func randomToken(_ length: Int = 40) -> String {
-    let alphabet = Array("abcdefghijkmnopqrstuvwxyz23456789")
-    var rng = SystemRandomNumberGenerator()
-    return String((0 ..< length).map { _ in alphabet.randomElement(using: &rng)! })
-}
-
-/// File and folder names that are safe everywhere: no slashes or colons, trimmed.
-func fileSafe(_ name: String) -> String {
-    let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        .replacingOccurrences(of: "/", with: "-")
-        .replacingOccurrences(of: ":", with: "-")
-    return cleaned.isEmpty ? "Untitled" : String(cleaned.prefix(120))
 }

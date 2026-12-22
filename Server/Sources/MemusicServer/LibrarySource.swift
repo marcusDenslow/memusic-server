@@ -23,6 +23,8 @@ public actor LibrarySource: Source {
         var bytes: Int64
         var format: AudioFormat
         var kbps: Int?
+        /// When the file last changed, seconds since 1970, as the scan found it.
+        var modified: Double?
     }
 
     struct Album: Codable, Sendable {
@@ -51,6 +53,8 @@ public actor LibrarySource: Source {
     private let cacheFile: URL
     private var albums: [Album] = []
     private var indexed: Date?
+    /// Counts what was filed: one that came while the folders were being walked may have been missed.
+    private var changes = 0
     private var indexing: Task<Void, Never>?
 
     public init(roots: [URL], cache: URL) {
@@ -220,7 +224,10 @@ public actor LibrarySource: Source {
     public func cancel(_ offer: Offer) async {}
 
     /// Look again the next time it's asked, rather than when the index is ten minutes old: something was just filed.
-    func invalidate() { indexed = nil }
+    func invalidate() {
+        indexed = nil
+        changes += 1
+    }
 
     func snapshot() async -> [Album] {
         await ensureIndex()
@@ -235,19 +242,18 @@ public actor LibrarySource: Source {
             await indexing.value
             return
         }
-        let roots = roots
-        let cacheFile = cacheFile
+        let roots = roots, cacheFile = cacheFile, seen = changes
         let task = Task.detached(priority: .utility) { Self.scan(roots, cacheFile: cacheFile) }
         indexing = Task { [weak self] in
             let result = await task.value
-            await self?.finishIndex(result)
+            await self?.finishIndex(result, seen)
         }
         await indexing?.value
     }
 
-    private func finishIndex(_ result: [Album]) {
+    private func finishIndex(_ result: [Album], _ seen: Int) {
         albums = result
-        indexed = .now
+        indexed = changes == seen ? .now : nil
         indexing = nil
         log("library: \(result.count) albums, \(result.reduce(0) { $0 + $1.tracks.count }) songs")
     }
@@ -279,7 +285,7 @@ public actor LibrarySource: Source {
                 guard AudioFiles.playable.contains(ext) else { continue }
                 let size = Int64(values.fileSize ?? 0)
                 let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-                let track: Track
+                var track: Track
                 if let hit = old[url.path], hit.size == size, hit.modified == modified {
                     track = hit.track
                 } else if let read = readTrack(url, size: size) {
@@ -287,6 +293,7 @@ public actor LibrarySource: Source {
                 } else {
                     continue
                 }
+                track.modified = modified > 0 ? modified : nil
                 fresh[url.path] = Cached(size: size, modified: modified, track: track)
                 byFolder[folder, default: ([], [])].tracks.append(track)
             }

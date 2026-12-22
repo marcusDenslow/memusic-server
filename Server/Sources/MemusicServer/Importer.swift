@@ -91,6 +91,11 @@ public actor Importer {
         records.filter { visible($0, to: viewer) }.map { var s = $0.status; s.songs = nil; return s }.reversed()
     }
 
+    /// Everyone's, for the owner's server page: each with whose it is. `owner` for imports from before users.
+    func everyone(owner: String) -> [ImportStatus] {
+        records.map { var s = $0.status; s.songs = nil; s.user = $0.user ?? owner; return s }.reversed()
+    }
+
     /// One import with every song's state. Imports saved before songs were tracked get theirs worked out, and a song
     /// marked "waiting" that this pass has already been past was found the first time (an older retry got that wrong).
     func detail(_ id: String, for viewer: String?) -> ImportStatus? {

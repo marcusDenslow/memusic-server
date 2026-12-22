@@ -15,13 +15,18 @@ public struct ServerInfo: Codable, Sendable {
     public var spotifyClientID: String?
     /// What this server can do beyond the basics, for clients to check before offering it: "stream" (play a search
     /// result as it arrives, `JobRequest.stream`), "remove" (delete from it, `CatalogRemoveRequest`), "invite"
-    /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums).
+    /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums),
+    /// "social" (`/v1/social`: friends, picks and +1s).
     public var features: [String]?
     /// The caller is the server's owner: may invite people from the phone.
     public var owner: Bool?
     /// The song check (each download's sound looked up in AcoustID): "on", or why it's off ("no AcoustID key…").
     /// nil from a server without it (before 0.5).
     public var songCheck: String?
+    /// A phone on the server's own Wi-Fi may ask to become a user of its own (`POST /v1/join`): "ask" (the owner lets
+    /// them in) or "open" (in at once). Only told to a caller without a token on the local network; nil otherwise,
+    /// and from servers before 0.6.
+    public var join: String?
 
     public struct SourceState: Codable, Sendable {
         public var id: String
@@ -109,6 +114,170 @@ public struct PairCode: Codable, Sendable {
         c.queryItems = urls.map { URLQueryItem(name: "url", value: $0) } + [URLQueryItem(name: "code", value: code)]
         let base = site.hasSuffix("/") ? String(site.dropLast()) : site
         return base + "/join#" + (c.percentEncodedQuery ?? "code=\(code)")
+    }
+}
+
+/// `POST /v1/join` (no token, from the server's own Wi-Fi only): a new person asking to be a user of their own.
+public struct JoinRequest: Codable, Sendable {
+    /// The name they'll have on the server: new, never one that exists.
+    public var user: String
+    /// Shown in `memusic devices` and to the owner: "Sam's iPhone".
+    public var device: String
+
+    public init(user: String, device: String) {
+        self.user = user
+        self.device = device
+    }
+}
+
+/// The answer to `POST /v1/join` and `GET /v1/join/{id}`. Every field but `status` is there only when it applies.
+public struct JoinReply: Codable, Sendable {
+    /// "joined" (open: in at once), "waiting" (for the owner), "approved", "denied" or "expired".
+    public var status: String
+    /// The request, to follow with `GET /v1/join/{id}?secret=…` (waiting only).
+    public var id: String?
+    public var secret: String?
+    /// joined, approved: the device's token, handed out once.
+    public var token: String?
+    /// joined, approved: the server's name and every address it has (MEMUSIC_URLS), to keep for away from home.
+    public var name: String?
+    public var urls: [String]?
+
+    public init(status: String, id: String? = nil, secret: String? = nil, token: String? = nil, name: String? = nil,
+                urls: [String]? = nil) {
+        self.status = status
+        self.id = id
+        self.secret = secret
+        self.token = token
+        self.name = name
+        self.urls = urls
+    }
+}
+
+/// `GET /v1/joins` (the owner): someone waiting to be let in.
+public struct JoinPending: Codable, Sendable, Identifiable, Hashable {
+    public var id: String
+    public var user: String
+    public var device: String
+    /// Where on the Wi-Fi it came from: "192.168.1.23".
+    public var address: String
+    public var created: Double
+    public var expires: Double
+
+    public init(id: String, user: String, device: String, address: String, created: Double, expires: Double) {
+        self.id = id
+        self.user = user
+        self.device = device
+        self.address = address
+        self.created = created
+        self.expires = expires
+    }
+}
+
+// MARK: - The owner's server page
+
+/// `GET /v1/owner/users` (the owner's phones and the server's command line): everyone on the server.
+public struct ServerUser: Codable, Sendable, Identifiable, Hashable {
+    public var name: String
+    /// Higher goes first at the sources. The owner starts at 10, invited people at 0, people who joined at -1.
+    public var priority: Int
+    public var owner: Bool
+    /// When they became a user; nil for the owner on servers from before users.
+    public var created: Double?
+    public var devices: [ServerDevice]
+    public var searches: Int
+    public var requests: Int
+    public var delivered: Int
+    public var bytes: Int64
+    /// Copies the check threw out (fakes, won't play).
+    public var rejected: Int
+    public var lastActive: Double?
+    /// What everyone sees them as, if the owner has changed that. `name` stays: everything of theirs goes by it.
+    public var called: String?
+    public var id: String { name }
+
+    public init(name: String, priority: Int, owner: Bool, created: Double?, devices: [ServerDevice], searches: Int, requests: Int,
+                delivered: Int, bytes: Int64, rejected: Int, lastActive: Double?) {
+        self.name = name
+        self.priority = priority
+        self.owner = owner
+        self.created = created
+        self.devices = devices
+        self.searches = searches
+        self.requests = requests
+        self.delivered = delivered
+        self.bytes = bytes
+        self.rejected = rejected
+        self.lastActive = lastActive
+    }
+}
+
+/// One paired phone. `id` stands for it (never its token); `current`: the phone asking.
+public struct ServerDevice: Codable, Sendable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var paired: Double
+    public var lastSeen: Double?
+    public var current: Bool
+
+    public init(id: String, name: String, paired: Double, lastSeen: Double?, current: Bool) {
+        self.id = id
+        self.name = name
+        self.paired = paired
+        self.lastSeen = lastSeen
+        self.current = current
+    }
+}
+
+/// `PUT /v1/owner/users/{name}`.
+/// `PUT /v1/owner/users/{name}/called` (servers with "names"): what everyone sees somebody as. nil: their own name again.
+public struct NameChange: Codable, Sendable {
+    public var called: String?
+
+    public init(called: String?) { self.called = called }
+}
+
+public struct PriorityChange: Codable, Sendable {
+    public var priority: Int
+
+    public init(priority: Int) {
+        self.priority = priority
+    }
+}
+
+/// `GET` / `PUT /v1/owner/join`: joining from the Wi-Fi, as set from the owner's phone (over MEMUSIC_JOIN).
+public struct JoinSetting: Codable, Sendable, Equatable {
+    /// "off", "ask" or "open": what was chosen.
+    public var mode: String
+    /// What it comes to: "open" is "ask" where something from the internet can reach the server.
+    public var effective: String
+    /// Open can be chosen and work as open (MEMUSIC_PUBLIC=1).
+    public var openAllowed: Bool
+    /// Set from a phone (true), or MEMUSIC_JOIN as the server started with (false).
+    public var fromPhone: Bool
+
+    public init(mode: String, effective: String = "", openAllowed: Bool = false, fromPhone: Bool = true) {
+        self.mode = mode
+        self.effective = effective
+        self.openAllowed = openAllowed
+        self.fromPhone = fromPhone
+    }
+}
+
+/// `GET` / `PUT /v1/owner/retention`: how long music the server filed stays on it. `days` nil: for good (the default).
+/// With `GET ?days=N`, the counts say what that setting would delete straight away.
+public struct RetentionSetting: Codable, Sendable, Equatable {
+    public var days: Int?
+    /// What goes at once (at `days`, or the setting asked about): albums, loose songs, and their size.
+    public var albums: Int
+    public var songs: Int
+    public var bytes: Int64
+
+    public init(days: Int?, albums: Int = 0, songs: Int = 0, bytes: Int64 = 0) {
+        self.days = days
+        self.albums = albums
+        self.songs = songs
+        self.bytes = bytes
     }
 }
 
@@ -257,6 +426,8 @@ public struct ImportStatus: Codable, Sendable, Identifiable {
     /// A second try at the songs not found the first time: how many, and how many searched so far.
     public var retryTotal: Int?
     public var retrySearched: Int?
+    /// Whose it is: only in the owner's list of everyone's (`GET /v1/owner/imports`).
+    public var user: String?
 
     public struct Song: Codable, Sendable, Hashable {
         public var title: String

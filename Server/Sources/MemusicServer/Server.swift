@@ -1,9 +1,10 @@
 import Foundation
 import Hummingbird
+import NIOCore
 import MeMusicCore
 
 public enum MemusicServer {
-    public static let version = "0.5.0"
+    public static let version = "0.6.0"
 
     /// `memusic serve`: the HTTP API, the search sessions and the job loop, until the process is stopped.
     public static func run(_ config: ServerConfig, sources: [any Source]) async throws {
@@ -16,18 +17,31 @@ public enum MemusicServer {
         await importer.start()
         let upgrader = Upgrader(config: config, auth: auth, searches: searches, pipeline: pipeline)
         await upgrader.start()
-        let catalog = Catalog(config: config, shelf: pipeline.shelf)
+        let catalog = Catalog(config: config, shelf: pipeline.shelf, provenance: pipeline.provenance)
         // Something filed (a delivery archived, a song played from search kept): in the catalogue at once.
         await pipeline.whenFiled { await catalog.invalidate() }
         let backups = Backups(config: config)
         let trash = Trash(config: config)
-        // What was deleted a week ago goes for good: checked now and every hour.
+        let joins = Joins(config: config, auth: auth)
+        let social = Social(config: config, auth: auth)
+        await auth.whenRemoved { await social.forget($0) }
+        await pipeline.whenReady { await social.getting($0) }
+        let making = Making(config: config, social: social, catalog: catalog, settling: AirState.heartbeat * 2)
+        await making.follow(social)
+        let retention = Retention(config: config, auth: auth, catalog: catalog, importer: importer, trash: trash, social: social)
+        // What was deleted a week ago goes for good, music past the owner's retention goes to the trash, and what was
+        // written down about albums and requests that are gone is forgotten: checked now and every hour.
         Task {
             while !Task.isCancelled {
                 await trash.purge()
+                await retention.sweep()
+                await pipeline.provenance.tidy()
+                await social.tidy(pipeline: pipeline)
+                await making.tidy()
                 try? await Task.sleep(for: .seconds(3600))
             }
         }
+        if let days = await retention.days { log("retention: music is deleted \(days) days after it comes") }
 
         if !FFmpeg.available { log("warning: ffmpeg/ffprobe not found on PATH; downloads can't be checked") }
         if sources.isEmpty { log("warning: no sources set up; searching is off (MEMUSIC_LIBRARY_PATHS, MEMUSIC_PLUGINS)") }
@@ -37,43 +51,78 @@ public enum MemusicServer {
         }
         if config.reviewCode != nil { log("review code set: pairing with it works any number of times") }
         log("song check: \(SongCheck.unavailable(config).map { "off, \($0)" } ?? "on (AcoustID)")")
+        if config.join == .open, config.joinMode != .open {
+            log("warning: MEMUSIC_JOIN=open needs MEMUSIC_PUBLIC=1 (nothing from the internet reaches this server); it's \(config.exposure.map { "MEMUSIC_PUBLIC=\($0)" } ?? "unset"), so joining asks the owner first")
+        }
+        let joining = await joins.mode
+        if joining != .off {
+            log("joining from the Wi-Fi: \(joining == .open ? "open, anyone on it is let in" : "on, the owner lets each one in") (priority \(config.joinPriority))")
+        }
 
         let router = routes(config: config, auth: auth, sources: sources, searches: searches, pipeline: pipeline, importer: importer,
-                            upgrader: upgrader, catalog: catalog, backups: backups, trash: trash)
+                            upgrader: upgrader, catalog: catalog, backups: backups, trash: trash, joins: joins, retention: retention,
+                            social: social, making: making)
         let app = Application(router: router, configuration: .init(address: .hostname("0.0.0.0", port: config.port),
                                                                     serverName: "memusic"))
         log("meMusic Server \(version) “\(config.name)” on port \(config.port), data in \(config.data.path), music in \(config.music.path)")
         try await app.runService()
     }
 
+    /// Someone's name in a path, as it was before it was made fit for one.
+    static func name(_ context: MemusicRequestContext) throws -> String {
+        let raw = try context.parameters.require("name")
+        return raw.removingPercentEncoding ?? raw
+    }
+
     static func routes(config: ServerConfig, auth: Auth, sources: [any Source], searches: Searches, pipeline: Pipeline,
-                       importer: Importer, upgrader: Upgrader, catalog: Catalog, backups: Backups, trash: Trash) -> Router<BasicRequestContext> {
-        let router = Router()
+                       importer: Importer, upgrader: Upgrader, catalog: Catalog, backups: Backups, trash: Trash,
+                       joins: Joins, retention: Retention? = nil, social: Social? = nil,
+                       making: Making? = nil) -> Router<MemusicRequestContext> {
+        let router = Router(context: MemusicRequestContext.self)
+        let social = social ?? Social(config: config, auth: auth)
+        let making = making ?? Making(config: config, social: social, catalog: catalog)
+        let together = making.together, air = making.air, taste = making.taste
 
         /// Who's asking, for a route behind the token check: `viewer` filters what they see (nil = the server's
         /// command line, which sees everyone's), `user` is who new work is for.
-        @Sendable func who(_ request: Request) async -> (viewer: String?, user: String) {
-            if case let .user(name) = await auth.caller(request.bearer) { return (name, name) }
-            return (nil, await auth.owner)
+        @Sendable func who(_ request: Request) async throws -> (viewer: String?, user: String) {
+            switch await auth.caller(request.bearer) {
+            case let .user(name): return (name, name)
+            case .admin: return (nil, await auth.owner)
+            // Let through by the token check, and taken off the server while the rest of their request arrived.
+            case .nobody: throw HTTPError(.unauthorized, message: "Not paired with this server.")
+            }
         }
 
-        /// Whose own music joins the library in the catalogue: someone who isn't the owner, their folder
-        /// (music/users/<name>); anyone, what they played from search without keeping it (music/stream/<name>).
-        @Sendable func viewer(_ request: Request) async -> Catalog.Viewer {
-            guard case let .user(name) = await auth.caller(request.bearer) else { return Catalog.Viewer(own: nil, streams: await auth.owner) }
-            return Catalog.Viewer(own: await auth.isOwner(name) ? nil : name, streams: name)
+        /// Whose music joins the library in the catalogue: someone who isn't the owner, their folder (music/users/<name>);
+        /// anyone, what they played from search without keeping it (music/stream/<name>), and the folders of those who
+        /// share their music with them.
+        @Sendable func viewer(_ request: Request) async throws -> Catalog.Viewer { try await social.viewer(for: try await who(request).user) }
+
+        /// The server's own command line (the admin token) and the owner's phones; anyone else is turned away.
+        @Sendable func ownerOnly(_ request: Request, _ message: String) async throws {
+            if let name = try await who(request).viewer, !(await auth.isOwner(name)) { throw HTTPError(.forbidden, message: message) }
         }
 
         // Open: enough to check an address before pairing, and pairing itself.
-        router.get("v1/info") { request, _ -> ServerInfo in
+        router.get("v1/info") { request, context -> ServerInfo in
             // Without a token, only enough to tell the address is right: which sources it has is for paired callers.
-            if case .nobody = await auth.caller(request.bearer) { return ServerInfo(name: config.name, version: version, sources: []) }
+            // A phone on the Wi-Fi also hears whether it may ask to join.
+            if case .nobody = await auth.caller(request.bearer) {
+                var info = ServerInfo(name: config.name, version: version, sources: [])
+                let joining = await joins.mode
+                if joining != .off, JoinGate.isLocal(ip: context.remoteIP, headers: request.headerDictionary) {
+                    info.join = joining.rawValue
+                }
+                return info
+            }
             var info = ServerInfo(name: config.name, version: version, sources: sources.map(\.id))
             var status: [SourceStatus] = []
             for source in sources { status.append(await source.status()) }
             info.status = status
             info.spotifyClientID = config.spotifyClientID
-            info.features = ["stream", "remove", "invite", "upgrade"]
+            // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -85,6 +134,23 @@ public enum MemusicServer {
             let address = request.headers.first { $0.name.canonicalName == "x-real-ip" }?.value
             let token = try await auth.pair(code: body.code.trimmingCharacters(in: .whitespaces), device: body.device, from: address)
             return PairResponse(token: token, name: config.name)
+        }
+        // Joining from the Wi-Fi (MEMUSIC_JOIN): a new person asks, then follows their request until it's answered.
+        router.post("v1/join") { request, context -> JoinReply in
+            let body = try await request.decode(as: JoinRequest.self, context: context)
+            return try await joins.request(body, address: context.remoteIP, headers: request.headerDictionary)
+        }
+        router.get("v1/join/:id") { request, context -> JoinReply in
+            let secret = request.uri.queryParameters["secret"].map(String.init) ?? ""
+            let wait = request.uri.queryParameters["wait"].flatMap { Double(String($0)) } ?? 0
+            guard let reply = await joins.poll(try context.parameters.require("id"), secret: secret, wait: wait) else {
+                throw HTTPError(.notFound, message: "That request is gone. Ask again.")
+            }
+            return reply
+        }
+        router.delete("v1/join/:id") { request, context -> HTTPResponse.Status in
+            let secret = request.uri.queryParameters["secret"].map(String.init) ?? ""
+            return await joins.cancel(try context.parameters.require("id"), secret: secret) ? .noContent : .notFound
         }
 
         // The command line on the server itself.
@@ -107,7 +173,8 @@ public enum MemusicServer {
         admin.put("users/:name") { request, context -> HTTPResponse.Status in
             let body = try await request.decode(as: PairFor.self, context: context)
             guard let priority = body.priority else { throw HTTPError(.badRequest, message: "Say which priority.") }
-            return await auth.setPriority(try context.parameters.require("name"), priority) ? .noContent : .notFound
+            let name = try context.parameters.require("name")
+            return await auth.setPriority(name.removingPercentEncoding ?? name, priority) ? .noContent : .notFound
         }
 
         /// An invite's link to send, when it's an invite: through the website if there is one, else this server's own
@@ -124,12 +191,10 @@ public enum MemusicServer {
         }
 
         // Paired devices and the command line.
-        let api = router.group("v1").add(middleware: TokenMiddleware(auth: auth))
+        let api = router.group("v1").add(middleware: FailureLog()).add(middleware: TokenMiddleware(auth: auth))
         // The owner inviting someone from their phone: the same as `memusic pair --user NAME --days N`.
         api.post("invites") { request, context -> PairCode in
-            if case let .user(name) = await auth.caller(request.bearer), !(await auth.isOwner(name)) {
-                throw HTTPError(.forbidden, message: "Only the server's owner can invite people.")
-            }
+            try await ownerOnly(request, "Only the server's owner can invite people.")
             let body = try await request.decode(as: InviteRequest.self, context: context)
             let user = body.user.trimmingCharacters(in: .whitespaces)
             guard !user.isEmpty else { throw HTTPError(.badRequest, message: "Give them a name.") }
@@ -137,11 +202,98 @@ public enum MemusicServer {
             let days = body.days ?? 7
             return invite(try await auth.newCode(urls: config.urls, user: user, priority: nil, days: days), days: days)
         }
+        // People on the Wi-Fi asking to join: the owner lets them in or doesn't (`memusic joins`).
+        api.get("joins") { request, _ -> [JoinPending] in
+            try await ownerOnly(request, "Only the server's owner can see who's asking to join.")
+            return await joins.pending()
+        }
+        api.post("joins/:id/approve") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can let people in.")
+            guard try await joins.approve(try context.parameters.require("id")) else {
+                throw HTTPError(.notFound, message: "That request is gone. It was answered, cancelled or it expired.")
+            }
+            return .noContent
+        }
+        // The owner's server page: everyone, their phones, joining, and everyone's requests. The same as `memusic users`,
+        // `devices` and `jobs` on the server.
+        let owner = api.group("owner")
+        @Sendable func name(_ context: MemusicRequestContext) throws -> String {
+            let raw = try context.parameters.require("name")
+            return raw.removingPercentEncoding ?? raw
+        }
+        owner.get("users") { request, _ -> [ServerUser] in
+            try await ownerOnly(request, "Only the server's owner can see who's on it.")
+            return await auth.ownerUsers(current: request.bearer)
+        }
+        owner.put("users/:name") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can change someone's place in line.")
+            let body = try await request.decode(as: PriorityChange.self, context: context)
+            guard (-100 ... 100).contains(body.priority) else { throw HTTPError(.badRequest, message: "Priority has to be between -100 and 100.") }
+            return await auth.setPriority(try name(context), body.priority) ? .noContent : .notFound
+        }
+        owner.put("users/:name/called") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can change what people are called.")
+            return try await auth.call(try name(context), try await request.decode(as: NameChange.self, context: context).called) ? .noContent : .notFound
+        }
+        owner.delete("users/:name") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can remove people.")
+            return try await auth.removeUser(try name(context)) ? .noContent : .notFound
+        }
+        owner.delete("devices/:id") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can unpair phones.")
+            return await auth.unpair(id: try context.parameters.require("id")) ? .noContent : .notFound
+        }
+        owner.get("jobs") { request, _ -> [Job] in
+            try await ownerOnly(request, "Only the server's owner can see everyone's requests.")
+            return await social.counted(await pipeline.jobs(for: nil))
+        }
+        owner.delete("jobs/:id") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can stop someone else's request.")
+            return await pipeline.cancel(try context.parameters.require("id"), for: nil) ? .noContent : .notFound
+        }
+        owner.get("imports") { request, _ -> [ImportStatus] in
+            try await ownerOnly(request, "Only the server's owner can see everyone's imports.")
+            return await importer.everyone(owner: await auth.owner)
+        }
+        // How long music stays: for good, or so many days after it came. `?days=N` says what that would delete now.
+        owner.get("retention") { request, _ -> RetentionSetting in
+            try await ownerOnly(request, "Only the server's owner can see how long music stays.")
+            guard let retention else { throw HTTPError(.notFound) }
+            let asking = request.uri.queryParameters["days"].flatMap { Int(String($0)) }
+            if let asking, !Retention.allowed.contains(asking) { throw HTTPError(.badRequest, message: "Pick 7 to 3650 days.") }
+            return await retention.setting(asking: asking)
+        }
+        owner.put("retention") { request, context -> RetentionSetting in
+            try await ownerOnly(request, "Only the server's owner can change how long music stays.")
+            guard let retention else { throw HTTPError(.notFound) }
+            struct Change: Decodable { let days: Int? }
+            let body = try await request.decode(as: Change.self, context: context)
+            if let days = body.days, !Retention.allowed.contains(days) { throw HTTPError(.badRequest, message: "Pick 7 to 3650 days.") }
+            return await retention.set(body.days)
+        }
+        owner.get("join") { request, _ -> JoinSetting in
+            try await ownerOnly(request, "Only the server's owner can see how people join.")
+            return await joins.setting()
+        }
+        owner.put("join") { request, context -> JoinSetting in
+            try await ownerOnly(request, "Only the server's owner can change how people join.")
+            struct Change: Decodable { let mode: String }
+            let body = try await request.decode(as: Change.self, context: context)
+            guard let mode = ServerConfig.JoinMode(rawValue: body.mode) else { throw HTTPError(.badRequest, message: "Pick off, ask or open.") }
+            return await joins.set(mode)
+        }
+        api.post("joins/:id/deny") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can turn people away.")
+            guard await joins.deny(try context.parameters.require("id")) else {
+                throw HTTPError(.notFound, message: "That request is gone. It was answered, cancelled or it expired.")
+            }
+            return .noContent
+        }
         api.post("searches") { request, context -> SearchResults in
             let body = try await request.decode(as: SearchRequest.self, context: context)
             let query = body.query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { throw HTTPError(.badRequest, message: "Type something to search for.") }
-            let user = await who(request).user
+            let user = try await who(request).user
             await auth.count(user, .search)
             // A person waiting: their place in the sources' queues comes from their priority.
             return await Requester.$current.withValue(await auth.requester(user, background: false)) {
@@ -159,23 +311,25 @@ public enum MemusicServer {
             guard let found = await searches.pick(body.candidate) else {
                 throw HTTPError(.notFound, message: "That result has expired. Search again.")
             }
-            return await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: await who(request).user,
-                                      stream: body.stream == true, keep: body.keep ?? true)
+            let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: try await who(request).user,
+                                         stream: body.stream == true, keep: body.keep ?? true)
+            if job.stream != true { await social.carry(to: job, from: await pipeline.jobs(for: job.user)) }
+            return job
         }
-        api.get("jobs") { request, _ -> [Job] in await pipeline.jobs(for: await who(request).viewer) }
+        api.get("jobs") { request, _ -> [Job] in await social.counted(await pipeline.jobs(for: try await who(request).viewer)) }
         // Upgrades to lossless: albums the phone has only lossy, found and requested one at a time.
         api.post("upgrades") { request, context -> [UpgradeStatus] in
             let body = try await request.decode(as: UpgradeRequest.self, context: context)
             guard !body.albums.isEmpty else { throw HTTPError(.badRequest, message: "Pick at least one album.") }
-            return await upgrader.add(body, user: await who(request).user)
+            return await upgrader.add(body, user: try await who(request).user)
         }
-        api.get("upgrades") { request, _ -> [UpgradeStatus] in await upgrader.list(for: await who(request).viewer) }
+        api.get("upgrades") { request, _ -> [UpgradeStatus] in await upgrader.list(for: try await who(request).viewer) }
         // ?key=: the phone's album id, which has slashes in it.
         api.delete("upgrades") { request, _ -> HTTPResponse.Status in
             guard let key = request.uri.queryParameters["key"].map(String.init), !key.isEmpty else {
                 throw HTTPError(.badRequest, message: "Say which (?key=).")
             }
-            return await upgrader.remove(key, for: await who(request).viewer) ? .noContent : .notFound
+            return await upgrader.remove(key, for: try await who(request).viewer) ? .noContent : .notFound
         }
         // Kill switches: data/flags.json, e.g. {"nav-autohide": false}, turns that change off in every paired app until
         // the entry is removed. Read each time, so editing the file is enough.
@@ -187,57 +341,63 @@ public enum MemusicServer {
         api.post("imports") { request, context -> ImportStatus in
             let body = try await request.decode(as: ImportRequest.self, context: context)
             guard !body.tracks.isEmpty else { throw HTTPError(.badRequest, message: "That playlist is empty.") }
-            return await importer.add(body, user: await who(request).user)
+            return await importer.add(body, user: try await who(request).user)
         }
-        api.get("imports") { request, _ -> [ImportStatus] in await importer.list(for: await who(request).viewer) }
+        api.get("imports") { request, _ -> [ImportStatus] in await importer.list(for: try await who(request).viewer) }
         api.post("imports/:id/retry") { request, context -> ImportStatus in
-            guard let status = await importer.retry(try context.parameters.require("id"), for: await who(request).viewer) else {
+            guard let status = await importer.retry(try context.parameters.require("id"), for: try await who(request).viewer) else {
                 throw HTTPError(.conflict, message: "That import is still running.")
             }
             return status
         }
         api.delete("imports/:id") { request, context -> HTTPResponse.Status in
-            let id = try context.parameters.require("id"), viewer = await who(request).viewer
+            let id = try context.parameters.require("id"), viewer = try await who(request).viewer
             guard await importer.remove(id, for: viewer) else { return .notFound }
             await pipeline.removeImport(id, for: viewer)
             return .noContent
         }
         api.get("imports/:id") { request, context -> ImportStatus in
-            guard let status = await importer.detail(try context.parameters.require("id"), for: await who(request).viewer) else {
+            guard let status = await importer.detail(try context.parameters.require("id"), for: try await who(request).viewer) else {
                 throw HTTPError(.notFound, message: "No such import.")
             }
             return status
         }
         api.get("jobs/:id") { request, context -> Job in
-            guard let job = await pipeline.job(try context.parameters.require("id"), for: await who(request).viewer) else {
+            guard let job = await pipeline.job(try context.parameters.require("id"), for: try await who(request).viewer) else {
                 throw HTTPError(.notFound, message: "No such request.")
             }
-            return job
+            return await social.counted([job])[0]
         }
         api.delete("jobs/:id") { request, context -> HTTPResponse.Status in
-            await pipeline.cancel(try context.parameters.require("id"), for: await who(request).viewer) ? .noContent : .notFound
+            await pipeline.cancel(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
         }
-        api.get("inbox") { request, _ -> [InboxItem] in await pipeline.inbox(for: await who(request).viewer) }
+        api.get("inbox") { request, _ -> [InboxItem] in await pipeline.inbox(for: try await who(request).viewer) }
         api.post("inbox/:id/delivered") { request, context -> HTTPResponse.Status in
-            await pipeline.delivered(try context.parameters.require("id"), for: await who(request).viewer) ? .noContent : .notFound
+            await pipeline.delivered(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
         }
         api.delete("inbox/:id") { request, context -> HTTPResponse.Status in
-            await pipeline.cancel(try context.parameters.require("id"), for: await who(request).viewer) ? .noContent : .notFound
+            await pipeline.cancel(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
         }
         api.get("files/:id") { request, context -> Response in
-            guard let url = await pipeline.filePath(try context.parameters.require("id"), for: await who(request).viewer) else {
+            guard let url = await pipeline.filePath(try context.parameters.require("id"), for: try await who(request).viewer) else {
                 throw HTTPError(.notFound, message: "No such file.")
             }
             return try await serve(url, request: request, context: context)
         }
         // The server's whole collection, to play on the phone without keeping it there.
-        api.get("catalog") { request, _ -> [CatalogAlbum] in await catalog.list(for: await viewer(request)) }
+        api.get("catalog") { request, _ -> [CatalogAlbum] in await catalog.list(for: try await viewer(request)) }
         api.get("catalog/albums/:id") { request, context -> CatalogAlbumDetail in
             let id = try context.parameters.require("id")
-            if let detail = await catalog.album(id, for: await viewer(request)) { return detail }
+            let user = try await who(request).user
+            if var detail = await catalog.album(id, for: try await viewer(request)) {
+                // How many it reached: only for the one who brought it.
+                if let brought = detail.album.brought, brought.you {
+                    detail.album.brought?.listeners = await social.listeners(of: id, since: brought.at, for: user)
+                }
+                return detail
+            }
             // A playlist opens the same way as an album.
-            let user = await who(request).user
-            let lists = await catalog.playlists(await importer.playlists(for: user), user: user, for: await viewer(request))
+            let lists = await catalog.playlists(await importer.playlists(for: user), user: user, for: try await viewer(request))
             guard let detail = lists.first(where: { $0.album.id == id }) else {
                 throw HTTPError(.notFound, message: "That album is no longer on the server.")
             }
@@ -245,14 +405,14 @@ public enum MemusicServer {
         }
         // Your playlists as the server has their songs: each imported playlist, matched against what's here.
         api.get("catalog/playlists") { request, _ -> [CatalogAlbum] in
-            let user = await who(request).user
-            return await catalog.playlists(await importer.playlists(for: user), user: user, for: await viewer(request)).map(\.album)
+            let user = try await who(request).user
+            return await catalog.playlists(await importer.playlists(for: user), user: user, for: try await viewer(request)).map(\.album)
         }
         // Deleting from a phone: an album, one of your playlists, or songs. Into the trash (a week), all or nothing; what
         // a playlist would lose stays, moved to Songs, when deleting an album. `dryRun` says what it would do.
         api.post("catalog/remove") { request, context -> CatalogRemoval in
             let body = try await request.decode(as: CatalogRemoveRequest.self, context: context)
-            let caller = await who(request), seeing = await viewer(request)
+            let caller = try await who(request), seeing = try await viewer(request)
 
             // One of your playlists: only the list goes.
             if let id = body.album, let list = await importer.playlists(for: caller.user).first(where: { ServerPlaylists.id(caller.user, $0.name) == id }) {
@@ -283,10 +443,15 @@ public enum MemusicServer {
                 throw HTTPError(.notFound, message: "That's no longer on the server.")
             }
 
-            // Everyone's playlists: one of the owner's songs may be in someone else's.
+            // Everyone's playlists: one of the owner's songs may be in someone else's, and so may one that's shared. Only
+            // the owner is told the names of other people's.
             var lists: [(viewer: Catalog.Viewer, wanted: [ServerPlaylists.Wanted])] = []
+            let toldNames = await auth.isOwner(caller.user)
             for user in await importer.users() {
-                lists.append((Catalog.Viewer(own: await auth.isOwner(user) ? nil : user, streams: user), await importer.playlists(for: user)))
+                let wanted = await importer.playlists(for: user).map { list in
+                    user == caller.user || toldNames ? list : ServerPlaylists.Wanted(name: CatalogRemoval.friends, tracks: list.tracks, updated: list.updated)
+                }
+                lists.append((await social.viewer(for: user), wanted))
             }
             let losses = await catalog.losses(of: Set(doomed.tracks.map(\.id)), lists: lists)
             let keep = body.keepPlaylistSongs ? Set(losses.keys) : []
@@ -307,7 +472,7 @@ public enum MemusicServer {
             return result
         }
         api.post("catalog/restore/:id") { request, context -> HTTPResponse.Status in
-            guard let entry = await trash.restore(try context.parameters.require("id"), user: await who(request).viewer) else {
+            guard let entry = await trash.restore(try context.parameters.require("id"), user: try await who(request).viewer) else {
                 throw HTTPError(.notFound, message: "That's gone from the server's trash.")
             }
             if let records = entry.records { await importer.putBack(records) }
@@ -319,16 +484,16 @@ public enum MemusicServer {
         // rebuilding its index.
         api.get("catalog/albums/:id/cover") { request, context -> Response in
             let id = try context.parameters.require("id")
-            var url = await pipeline.shelf.cover(id, for: await who(request).viewer)
-            if url == nil { url = await catalog.cover(id, for: await viewer(request)) }
+            var url = await pipeline.shelf.cover(id, for: try await who(request).viewer)
+            if url == nil { url = await catalog.cover(id, for: try await viewer(request)) }
             guard let url else { throw HTTPError(.notFound, message: "That album has no cover.") }
             return try await serve(url, request: request, context: context)
         }
         // A song's embedded picture: for albums and folders without a cover image of their own.
         api.get("catalog/tracks/:id/cover") { request, context -> Response in
             let id = try context.parameters.require("id")
-            var picture = await pipeline.shelf.picture(id, for: await who(request).viewer)
-            if picture == nil { picture = await catalog.picture(id, for: await viewer(request)) }
+            var picture = await pipeline.shelf.picture(id, for: try await who(request).viewer)
+            if picture == nil { picture = await catalog.picture(id, for: try await viewer(request)) }
             guard let data = picture else { throw HTTPError(.notFound, message: "That song has no picture.") }
             var headers = HTTPFields()
             headers[.contentType] = data.starts(with: [0x89, 0x50, 0x4E, 0x47]) ? "image/png" : "image/jpeg"
@@ -337,15 +502,227 @@ public enum MemusicServer {
         }
         api.get("catalog/tracks/:id") { request, context -> Response in
             let id = try context.parameters.require("id")
-            var url = await pipeline.shelf.file(id, for: await who(request).viewer)
-            if url == nil { url = await catalog.file(id, for: await viewer(request)) }
+            var url = await pipeline.shelf.file(id, for: try await who(request).viewer)
+            if url == nil { url = await catalog.file(id, for: try await viewer(request)) }
             guard let url else { throw HTTPError(.notFound, message: "That song is no longer on the server.") }
             return try await serve(url, request: request, context: context)
         }
 
+        // The people on this server, to each other: friends' plays, picks and +1s. Off until someone turns it on for
+        // themselves; who sees what is all decided in Social. Who's asking is settled before the body is read: someone taken
+        // off the server while theirs is still arriving is nobody by then.
+        @Sendable func friends(of user: String) async -> SocialOverview {
+            var all = await social.overview(for: user, catalog: catalog, pipeline: pipeline)
+            for i in all.people.indices {
+                let standing = await air.standing(all.people[i].name, for: user)
+                if standing.on { (all.people[i].air, all.people[i].jam) = (true, standing.jam) }
+            }
+            return all
+        }
+        api.get("social") { request, _ -> SocialOverview in await friends(of: try await who(request).user) }
+        api.put("social/settings") { request, context -> SocialOverview in
+            let user = try await who(request).user
+            let told = try await request.decode(as: ToldSettings.self, context: context)
+            await social.set(told.settings, unsaid: told.unsaid, for: user)
+            return await friends(of: user)
+        }
+        api.put("social/picture") { request, context -> SocialOverview in
+            let user = try await who(request).user
+            try await social.picture(Data(buffer: try await request.body.collect(upTo: SocialPerson.pictureBytes)), of: user)
+            return await friends(of: user)
+        }
+        api.delete("social/picture") { request, _ -> SocialOverview in
+            let user = try await who(request).user
+            try await social.picture(nil, of: user)
+            return await friends(of: user)
+        }
+        api.get("social/people/:name/picture") { request, context -> Response in
+            let file = try await social.pictureFile(of: try Self.name(context), for: try await who(request).user)
+            return try await serve(file, request: request, context: context)
+        }
+        // The same answer whether it was kept or dropped: the phone needn't know, and doesn't try again.
+        api.post("social/listens") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            await social.listen(try await request.decode(as: SocialListen.self, context: context), from: user, catalog: catalog)
+            return .noContent
+        }
+        api.put("social/pick") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            let body = try await request.decode(as: PickRequest.self, context: context), seeing = await social.viewer(for: user)
+            var album = await catalog.album(body.album, for: seeing)?.album
+            if album == nil {
+                album = await catalog.playlists(await importer.playlists(for: user), user: user, for: seeing).first { $0.album.id == body.album }?.album
+            }
+            try await social.pick(album, note: body.note, for: user)
+            return .noContent
+        }
+        api.delete("social/pick") { request, _ -> HTTPResponse.Status in
+            try await social.unpick(for: try await who(request).user)
+            return .noContent
+        }
+        api.put("social/requests/:id/vote") { request, context -> HTTPResponse.Status in
+            try await social.vote(try context.parameters.require("id"), true, by: try await who(request).user, pipeline: pipeline)
+            return .noContent
+        }
+        api.delete("social/requests/:id/vote") { request, context -> HTTPResponse.Status in
+            try await social.vote(try context.parameters.require("id"), false, by: try await who(request).user, pipeline: pipeline)
+            return .noContent
+        }
+
+        // What they make for each other (Together), being on air (Air) and taste (Taste). Theirs to decide who may.
+        api.get("social/together") { request, _ -> MeMusicCore.Together in await together.everything(for: try await who(request).user) }
+        api.get("social/songs") { request, _ -> [FoundSong] in
+            let user = try await who(request).user
+            return await catalog.songs(matching: request.uri.queryParameters["q"].map(String.init) ?? "", for: await social.viewer(for: user))
+        }
+        api.post("social/playable") { request, context -> [Bool] in
+            let user = try await who(request).user
+            return try await together.playable(try await request.decode(as: PlayableRequest.self, context: context), for: user)
+        }
+        api.post("social/playlists") { request, context -> SharedPlaylist in
+            let user = try await who(request).user
+            return try await together.make(try await request.decode(as: SharedPlaylistRequest.self, context: context), by: user)
+        }
+        api.get("social/playlists/:id") { request, context -> SharedPlaylist in
+            try await together.playlist(try context.parameters.require("id"), for: try await who(request).user)
+        }
+        api.post("social/playlists/:id/changes") { request, context -> SharedPlaylist in
+            let user = try await who(request).user, id = try context.parameters.require("id")
+            return try await together.change(id, try await request.decode(as: [SharedPlaylistChange].self, context: context), by: user)
+        }
+        api.delete("social/playlists/:id") { request, context -> HTTPResponse.Status in
+            try await together.leave(try context.parameters.require("id"), try await who(request).user)
+            return .noContent
+        }
+        api.put("social/week") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await together.nominate(try await request.decode(as: SongName.self, context: context), by: user)
+            return .noContent
+        }
+        api.delete("social/week") { request, _ -> HTTPResponse.Status in
+            try await together.nominate(nil, by: try await who(request).user)
+            return .noContent
+        }
+        api.post("social/week/guesses") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await together.guess(try await request.decode(as: WeekGuesses.self, context: context), by: user)
+            return .noContent
+        }
+        api.post("social/gifts") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await making.give(try await request.decode(as: GiftRequest.self, context: context), from: user)
+            return .noContent
+        }
+        api.delete("social/gifts/:id") { request, context -> HTTPResponse.Status in
+            try await together.putAway(try context.parameters.require("id"), try await who(request).user)
+            return .noContent
+        }
+        api.post("social/parcels") { request, context -> ParcelSent in
+            let user = try await who(request).user
+            let body = try JSONDecoder().decode(ParcelRequest.self, from: Data(buffer: try await request.body.collect(upTo: 4 << 20)))
+            return try await making.pack(body, from: user)
+        }
+        api.get("social/parcels/:id") { request, context -> Parcel in
+            try await together.parcel(try context.parameters.require("id"), for: try await who(request).user)
+        }
+        api.post("social/parcels/:id/open") { request, context -> HTTPResponse.Status in
+            try await together.opened(try context.parameters.require("id"), by: try await who(request).user)
+            return .noContent
+        }
+        api.delete("social/parcels/:id") { request, context -> HTTPResponse.Status in
+            try await together.unpack(try context.parameters.require("id"), by: try await who(request).user)
+            return .noContent
+        }
+        api.post("social/lend") { request, context -> LendAnswer in
+            let user = try await who(request).user
+            return try await making.lend(try await request.decode(as: LendRequest.self, context: context), from: user)
+        }
+        api.put("social/lend/:ticket") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user, ticket = try context.parameters.require("ticket")
+            let name = request.uri.queryParameters["name"].map(String.init) ?? "", temp = try await making.lending.expect(ticket, from: user)
+            try await Upload.save(request, to: temp, most: Lending.limits.bytes, spare: Lending.limits.spare)
+            try await making.took(temp, named: name, for: ticket, from: user)
+            return .noContent
+        }
+        api.put("social/lend/:ticket/cover") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await making.lending.cover(Data(buffer: try await request.body.collect(upTo: Lending.limits.cover)), for: try context.parameters.require("ticket"), from: user)
+            return .noContent
+        }
+        api.delete("social/lend/:ticket") { request, context -> HTTPResponse.Status in
+            await making.lending.drop(try context.parameters.require("ticket"), from: try await who(request).user)
+            return .noContent
+        }
+        api.post("social/tapes") { request, context -> Mixtape in
+            let user = try await who(request).user
+            return try await together.tape(try await request.decode(as: MixtapeRequest.self, context: context), from: user)
+        }
+        api.get("social/tapes/:id") { request, context -> Mixtape in
+            try await together.mixtape(try context.parameters.require("id"), for: try await who(request).user)
+        }
+        api.put("social/tapes/:id/voices/:spot") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            let sound = try await request.body.collect(upTo: Mixtape.voiceBytes)
+            try await together.voice(Data(buffer: sound), try context.parameters.require("spot"), on: try context.parameters.require("id"), by: user)
+            return .noContent
+        }
+        api.get("social/tapes/:id/voices/:spot") { request, context -> Response in
+            let file = try await together.voiceFile(try context.parameters.require("spot"), on: try context.parameters.require("id"), for: try await who(request).user)
+            return try await serve(file, request: request, context: context)
+        }
+        api.post("social/tapes/:id/:step") { request, context -> HTTPResponse.Status in
+            try await making.step(try context.parameters.require("step"), try context.parameters.require("id"), by: try await who(request).user)
+            return .noContent
+        }
+        api.delete("social/tapes/:id") { request, context -> HTTPResponse.Status in
+            try await together.bin(try context.parameters.require("id"), by: try await who(request).user)
+            return .noContent
+        }
+        api.put("social/air") { request, context -> [String] in
+            let user = try await who(request).user
+            return try await air.tell(try await request.decode(as: AirState.self, context: context), from: user)
+        }
+        api.delete("social/air") { request, _ -> HTTPResponse.Status in
+            await air.off(try await who(request).user)
+            return .noContent
+        }
+        api.get("social/air/:name") { request, context -> AirNow in
+            let after = request.uri.queryParameters["after"].flatMap { Int($0) }
+            let apart = request.uri.queryParameters["apart"] == "1"
+            return try await air.listen(to: try Self.name(context), after: after, apart: apart, as: try await who(request).user)
+        }
+        api.get("social/air") { request, _ -> JamDesk in
+            try await air.desk(of: try await who(request).user, after: request.uri.queryParameters["after"].flatMap { Int($0) })
+        }
+        api.post("social/air/:name/songs") { request, context -> JamAnswer in
+            let user = try await who(request).user
+            return try await air.add(try await request.decode(as: [SongName].self, context: context), to: try Self.name(context), by: user)
+        }
+        api.delete("social/air/:name/songs/:id") { request, context -> HTTPResponse.Status in
+            try await air.takeOut(try context.parameters.require("id"), of: try Self.name(context), by: try await who(request).user)
+            return .noContent
+        }
+        api.get("social/news") { request, _ -> SocialNews in
+            let user = try await who(request).user
+            let version = await air.news(for: user, after: request.uri.queryParameters["after"].flatMap { Int($0) })
+            return SocialNews(version: version, waiting: await together.waiting(for: user))
+        }
+        api.delete("social/air/:name") { request, context -> HTTPResponse.Status in
+            await air.leave(try Self.name(context), try await who(request).user)
+            return .noContent
+        }
+        api.put("social/taste") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            await taste.set(try await request.decode(as: [TastePlay].self, context: context), for: user)
+            return .noContent
+        }
+        api.get("social/blend/:name") { request, context -> Blend in
+            try await taste.blend(try await who(request).user, with: try Self.name(context))
+        }
+
         // Notifications: the caller's own ntfy topic.
         api.get("me/notify") { request, _ -> NotifySettings in
-            NotifySettings(ntfy: await auth.ntfy(await who(request).user))
+            NotifySettings(ntfy: await auth.ntfy(try await who(request).user))
         }
         api.put("me/notify") { request, context -> HTTPResponse.Status in
             let body = try await request.decode(as: NotifySettings.self, context: context)
@@ -355,15 +732,15 @@ public enum MemusicServer {
                       parsed.path.count > 1 else {
                     throw HTTPError(.badRequest, message: "That isn't an ntfy topic address, like https://ntfy.sh/your-topic.")
                 }
-                await auth.setNtfy(await who(request).user, url)
+                await auth.setNtfy(try await who(request).user, url)
             } else {
-                await auth.setNtfy(await who(request).user, nil)
+                await auth.setNtfy(try await who(request).user, nil)
             }
             return .noContent
         }
         api.post("me/notify/test") { request, _ -> HTTPResponse.Status in
             do {
-                try await pipeline.testNotification(user: await who(request).user)
+                try await pipeline.testNotification(user: try await who(request).user)
             } catch Notifier.NotifyError.noTopic {
                 throw HTTPError(.conflict, message: "Notifications aren't set up for you on this server.")
             } catch {
@@ -373,9 +750,9 @@ public enum MemusicServer {
         }
 
         // Backups: each phone's files, kept once per user however many backups have them.
-        api.get("backups") { request, _ -> [BackupSummary] in await backups.list(await who(request).user) }
+        api.get("backups") { request, _ -> [BackupSummary] in await backups.list(try await who(request).user) }
         api.get("backups/:id") { request, context -> BackupManifest in
-            guard let manifest = await backups.manifest(await who(request).user, id: try context.parameters.require("id")) else {
+            guard let manifest = await backups.manifest(try await who(request).user, id: try context.parameters.require("id")) else {
                 throw HTTPError(.notFound, message: "No such backup.")
             }
             return manifest
@@ -389,7 +766,7 @@ public enum MemusicServer {
                 throw HTTPError(.badRequest, message: "That backup didn't read right.")
             }
             manifest.id = id
-            let missing = try await backups.save(await who(request).user, manifest)
+            let missing = try await backups.save(try await who(request).user, manifest)
             guard missing.isEmpty else {
                 throw HTTPError(.conflict, message: missing.count == 1 ? "A file of this backup hasn't arrived. Send it first."
                     : "\(missing.count) files of this backup haven't arrived. Send them first.")
@@ -397,20 +774,20 @@ public enum MemusicServer {
             return .noContent
         }
         api.delete("backups/:id") { request, context -> HTTPResponse.Status in
-            await backups.delete(await who(request).user, id: try context.parameters.require("id")) ? .noContent : .notFound
+            await backups.delete(try await who(request).user, id: try context.parameters.require("id")) ? .noContent : .notFound
         }
         api.post("backups/missing") { request, context -> BackupHashes in
             let body = try await request.body.collect(upTo: 16 << 20)
             guard let asked = try? JSONDecoder().decode(BackupHashes.self, from: Data(buffer: body)) else {
                 throw HTTPError(.badRequest, message: "That list didn't read right.")
             }
-            return BackupHashes(hashes: await backups.missing(await who(request).user, asked.hashes))
+            return BackupHashes(hashes: await backups.missing(try await who(request).user, asked.hashes))
         }
         // One file, streamed to disk as it comes and hashed on the way: it's kept only if it matches its name.
         api.put("backups/blobs/:hash") { request, context -> HTTPResponse.Status in
             let hash = try context.parameters.require("hash")
             guard BackupHashes.valid(hash) else { throw HTTPError(.badRequest, message: "That isn't a file's hash.") }
-            let user = await who(request).user
+            let user = try await who(request).user
             let temp = try await backups.incoming(user)
             guard FileManager.default.createFile(atPath: temp.path, contents: nil),
                   let out = try? FileHandle(forWritingTo: temp) else {
@@ -437,7 +814,7 @@ public enum MemusicServer {
             return .noContent
         }
         api.get("backups/blobs/:hash") { request, context -> Response in
-            guard let url = await backups.blob(await who(request).user, try context.parameters.require("hash")) else {
+            guard let url = await backups.blob(try await who(request).user, try context.parameters.require("hash")) else {
                 throw HTTPError(.notFound, message: "That file isn't in your backups.")
             }
             return try await serve(url, request: request, context: context, type: "application/octet-stream")
@@ -446,7 +823,7 @@ public enum MemusicServer {
     }
 
     /// A file, honouring `Range` so an interrupted download can resume where it stopped.
-    static func serve(_ url: URL, request: Request, context: BasicRequestContext, type: String? = nil) async throws -> Response {
+    static func serve(_ url: URL, request: Request, context: some RequestContext, type: String? = nil) async throws -> Response {
         let size = Int((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)??.intValue ?? 0)
         guard size > 0 else { throw HTTPError(.notFound, message: "No such file.") }
         let io = FileIO()
@@ -514,6 +891,32 @@ extension BackupSummary: @retroactive ResponseEncodable {}
 extension BackupManifest: @retroactive ResponseEncodable {}
 extension BackupHashes: @retroactive ResponseEncodable {}
 extension NotifySettings: @retroactive ResponseEncodable {}
+extension JoinReply: @retroactive ResponseEncodable {}
+extension ServerUser: @retroactive ResponseEncodable {}
+extension JoinSetting: @retroactive ResponseEncodable {}
+extension RetentionSetting: @retroactive ResponseEncodable {}
+extension JoinPending: @retroactive ResponseEncodable {}
+
+/// Each request's context: Hummingbird's own, and the address the connection came from (for joining, `JoinGate`).
+public struct MemusicRequestContext: RequestContext, RemoteAddressRequestContext {
+    public var coreContext: CoreRequestContextStorage
+    public let remoteAddress: SocketAddress?
+
+    public init(source: ApplicationRequestContextSource) {
+        coreContext = .init(source: source)
+        remoteAddress = source.channel.remoteAddress
+    }
+
+    /// "192.168.1.23": the caller's address, or nil (a test, a Unix socket).
+    var remoteIP: String? { remoteAddress?.ipAddress }
+}
+
+extension Request {
+    /// The headers by lowercased name; the first of each.
+    var headerDictionary: [String: String] {
+        Dictionary(headers.map { ($0.name.canonicalName.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
+    }
+}
 
 /// `GET /v1/admin/backups`: one user's backups and the space they take.
 public struct BackupStore: Codable, Sendable, ResponseEncodable {

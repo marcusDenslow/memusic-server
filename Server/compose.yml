@@ -31,6 +31,11 @@ services:
       # The song check: each download's sound looked up in AcoustID, to catch an album that isn't what it says.
       MEMUSIC_ACOUSTID_KEY: ${MEMUSIC_ACOUSTID_KEY:-}
       MEMUSIC_ACOUSTID_APP: ${MEMUSIC_ACOUSTID_APP:-}
+      # Phones on your Wi-Fi asking to join, each as a new user: off, ask (you let each one in) or open (only with
+      # MEMUSIC_PUBLIC=1, nothing from the internet reaching the server). setup.sh asks.
+      MEMUSIC_JOIN: ${MEMUSIC_JOIN:-off}
+      MEMUSIC_JOIN_PRIORITY: ${MEMUSIC_JOIN_PRIORITY:--1}
+      MEMUSIC_PUBLIC: ${MEMUSIC_PUBLIC:-}
       TZ: ${TZ:-UTC}
     volumes:
       - ./data/config:/config # tokens, requests

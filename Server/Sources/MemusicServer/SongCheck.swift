@@ -105,7 +105,7 @@ public actor SongCheck {
         request.httpBody = Data(form.map { "\($0.key)=\(Self.formEscape($0.value))" }.joined(separator: "&").utf8)
 
         for attempt in 0 ..< 3 {
-            guard let (data, response) = try? await URLSession.shared.data(for: request) else { return .failed }
+            guard let (data, response) = try? await URLSession.shared.answer(to: request) else { return .failed }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 429 || status == 503 {
                 // Asked to slow down: wait longer each time.

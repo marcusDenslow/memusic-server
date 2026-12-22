@@ -61,6 +61,12 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     /// Upgrading something already on the phone to lossless: the phone's id for it (an album's), handed back on the
     /// delivered `InboxItem` so the phone swaps the files under it instead of adding a second copy.
     public var replaces: String?
+    /// How many others want it too (+1s, `SharedRequest`): for the one who asked, and the server's owner. nil when
+    /// nobody has said so.
+    public var votes: Int?
+
+    /// Whose request this came with: someone else asked for it, and you gave it a +1. nil for your own.
+    public var from: String?
 
     // The details, only from `GET /v1/jobs/{id}` (the list leaves them out to stay small).
     /// What happened, oldest first.

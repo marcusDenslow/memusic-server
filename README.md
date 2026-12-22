@@ -1,5 +1,7 @@
 # meMusic Server
 
+[![Server](https://github.com/marcusDenslow/memusic-server/actions/workflows/server.yml/badge.svg)](https://github.com/marcusDenslow/memusic-server/actions/workflows/server.yml)
+
 This is the home server half of meMusic, a lossless music player I'm making for iPhone. You run it on a machine at home, and the app talks to it from wherever you are.
 
 It does two things.
@@ -40,7 +42,9 @@ It's Swift 6 on [Hummingbird](https://github.com/hummingbird-project/hummingbird
     cd Server
     MEMUSIC_LIBRARY_PATHS=~/Music swift run memusic serve
 
-and only build the container to check things before deploying. `swift test` runs the tests, in `Server/` and in `Packages/MeMusicCore/`.
+and only build the container to check things before deploying. `swift test` runs the tests, in `Server/` and in `Packages/MeMusicCore/`. GitHub runs them on Linux for every change, and builds and starts the container.
+
+Pull requests are welcome. This repo is copied from a private one that has the app too, so I bring your change in there and it comes back with the next update, rather than being merged here.
 
 Sources are plugins. If you'd like it to pull from somewhere else (Navidrome, a Bandcamp collection, whatever you've got) you implement one protocol and add one line where the sources get registered. The long guide has the details.
 

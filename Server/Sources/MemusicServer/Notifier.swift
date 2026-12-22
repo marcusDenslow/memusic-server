@@ -36,10 +36,18 @@ public actor Notifier {
         await send(to: job.user, title: "Couldn't get \(job.candidate.title)", message: reason, tags: ["warning"])
     }
 
+    /// Someone on the Wi-Fi asking to join (MEMUSIC_JOIN=ask): to the owner, who lets them in from the app or the
+    /// command line.
+    func joinRequest(user: String, device: String) async {
+        await send(to: nil, title: "\(user) wants to join from \(device)",
+                   message: "Open meMusic to let them in. The request expires in 15 minutes.",
+                   tags: ["wave"])
+    }
+
     /// `POST /v1/me/notify/test`.
     func test(user: String?) async throws {
         guard let url = await topic(for: user) else { throw NotifyError.noTopic }
-        try await post(url, title: "meMusic", message: "Notifications from this server reach you. 🎧", tags: ["white_check_mark"])
+        try await post(url, title: "meMusic", message: "Notifications from this server are working. 🎧", tags: ["white_check_mark"])
     }
 
     enum NotifyError: Error { case noTopic, refused(Int) }
@@ -62,7 +70,7 @@ public actor Notifier {
         req.setValue(Self.header(title), forHTTPHeaderField: "Title")
         req.setValue(tags.joined(separator: ","), forHTTPHeaderField: "Tags")
         req.setValue("memusic://", forHTTPHeaderField: "Click")
-        let (_, response) = try await URLSession.shared.data(for: req)
+        let (_, response) = try await URLSession.shared.answer(to: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200 ..< 300).contains(status) else { throw NotifyError.refused(status) }
     }

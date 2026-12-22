@@ -34,7 +34,7 @@ import Testing
     }
 
     /// AcoustID's lookup, always hearing the same recording. Returns its address and the task serving it.
-    static func fakeAcoustID(title: String, artist: String) async throws -> (URL, Task<Void, Error>) {
+    static func fakeAcoustID(title: String, artist: String) async throws -> URL {
         let router = Router()
         router.post("v2/lookup") { request, _ -> Response in
             let key = request.headers.first { $0.name.canonicalName == "acoustid-app-key" }?.value
@@ -48,10 +48,10 @@ import Testing
         let port = AsyncStream<Int>.makeStream()
         let app = Application(router: router, configuration: .init(address: .hostname("127.0.0.1", port: 0)),
                               onServerRunning: { port.continuation.yield($0.localAddress?.port ?? 0) })
-        let task = Task { try await app.runService() }
+        Task { try await app.runService() } // never stopped: see PluginTests.withPlugin
         var bound = 0
         for await p in port.stream { bound = p; break }
-        return (URL(string: "http://127.0.0.1:\(bound)/v2/lookup")!, task)
+        return URL(string: "http://127.0.0.1:\(bound)/v2/lookup")!
     }
 
     func run(hearing title: String, by artist: String) async throws -> Job {
@@ -59,8 +59,8 @@ import Testing
         let bin = root.appending(path: "bin"), peer = root.appending(path: "peer")
         for dir in [bin, peer] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         try Self.fakeFpcalc(in: bin)
-        let (url, server) = try await Self.fakeAcoustID(title: title, artist: artist)
-        defer { server.cancel(); try? FileManager.default.removeItem(at: root) }
+        let url = try await Self.fakeAcoustID(title: title, artist: artist)
+        defer { try? FileManager.default.removeItem(at: root) }
 
         let file = peer.appending(path: "01 - Paranoid Android.wav")
         try PlayNowTests.noise(file, seed: 7)

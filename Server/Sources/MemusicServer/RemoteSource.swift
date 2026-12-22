@@ -56,6 +56,7 @@ public final class RemoteSource: Source, @unchecked Sendable {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var started: String?
+                var failure: Error?
                 do {
                     let reply: PluginAPI.Started = try await self.post("v1/searches", PluginAPI.SearchRequest(query: query, requester: requester))
                     started = reply.id
@@ -71,11 +72,13 @@ public final class RemoteSource: Source, @unchecked Sendable {
                             break
                         }
                     }
-                    continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    failure = error
                 }
-                if Task.isCancelled, let id = started { try? await self.delete("v1/searches/\(id)") }
+                // Asked first: finishing cancels this task too, and then every search would look like one that was left.
+                let left = Task.isCancelled
+                continuation.finish(throwing: failure)
+                if left, let id = started { Task { try? await self.delete("v1/searches/\(id)") } }
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -183,7 +186,7 @@ public final class RemoteSource: Source, @unchecked Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(body)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.answer(to: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200 ..< 300).contains(status) else {
             let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error.message

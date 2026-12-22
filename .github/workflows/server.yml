@@ -1,0 +1,64 @@
+# Tests the server the way people run it: on Linux, and as the container the README has them build.
+# scripts/publish-open.sh copies this file to memusic-server, so it runs there too.
+name: Server
+
+on:
+  pull_request:
+    paths: &paths
+      - "Server/**"
+      - "Packages/MeMusicCore/**"
+      - ".dockerignore"
+      - ".github/workflows/server.yml"
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run before it. On main every run finishes.
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests on Linux
+    runs-on: ubuntu-latest
+    container: swift:6.4-noble # the same as in Server/Dockerfile
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ffmpeg and fpcalc
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg libchromaprint-tools
+      # The libraries take most of the build, and only change with Package.resolved.
+      - uses: actions/cache@v6
+        with:
+          path: Server/.build
+          key: server-swift6.4-${{ hashFiles('Server/Package.resolved') }}
+      - name: Test the core
+        run: swift test --package-path Packages/MeMusicCore
+      - name: Build the server and its tests
+        run: swift build --build-tests --package-path Server --force-resolved-versions
+      - name: Test the server
+        run: swift test --skip-build --package-path Server --force-resolved-versions
+
+  container:
+    name: Container builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: Server
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and start it, as in the README
+        run: docker compose up -d --build
+      - name: It answers
+        run: curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://localhost:8484/v1/info
+      - name: A phone can be paired
+        run: docker compose exec -T memusic memusic pair
+      - name: What it said
+        if: failure()
+        run: docker compose logs

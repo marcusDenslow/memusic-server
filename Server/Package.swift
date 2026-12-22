@@ -35,6 +35,7 @@ let package = Package(
         .testTarget(name: "MemusicServerTests", dependencies: [
             "MemusicServer", "MemusicPluginKit",
             .product(name: "Hummingbird", package: "hummingbird"),
+            .product(name: "HummingbirdTesting", package: "hummingbird"),
         ]),
     ]
 )

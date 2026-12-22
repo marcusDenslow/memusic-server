@@ -24,6 +24,9 @@ public struct CatalogAlbum: Codable, Sendable, Hashable, Identifiable {
 	/// its library for its owner; never the server's own music folders. nil from servers before 0.3 and from Jellyfin
 	/// and Subsonic, which can't.
 	public var removable: Bool?
+	/// Who got it onto the server, when they share that with the one asking (`SocialSettings.music`). nil otherwise, for
+	/// the server's own music folders, from servers without "social", and from Jellyfin and Subsonic.
+	public var brought: AlbumCredit?
 
 	public init(id: String, title: String, artist: String? = nil, year: String? = nil, songs: Int, seconds: Double, bytes: Int64, format: String? = nil, hasCover: Bool) {
 		self.id = id
@@ -107,12 +110,16 @@ public struct CatalogRemoval: Codable, Sendable, Hashable {
 	public var bytes: Int64
 	/// Songs staying for a playlist's sake (deleting an album); a playlist's songs, when only the playlist goes.
 	public var kept: Int
-	/// The playlists those songs are kept for; with `keepPlaylistSongs` off, the playlists that lose a song.
+	/// The playlists those songs are kept for; with `keepPlaylistSongs` off, the playlists that lose a song. Somebody
+	/// else's is only `friends`, except to the server's owner.
 	public var playlists: [String]
 	/// Only the list goes (one of your playlists): its songs stay.
 	public var playlist: Bool
 	/// After the real thing: the id to put it back with.
 	public var undo: String?
+
+	/// Stands for any playlist of somebody else's: its name isn't for the one asking.
+	public static let friends = "a friend's playlist"
 
 	public init(title: String, songs: Int, bytes: Int64, kept: Int, playlists: [String], playlist: Bool = false, undo: String? = nil) {
 		self.title = title

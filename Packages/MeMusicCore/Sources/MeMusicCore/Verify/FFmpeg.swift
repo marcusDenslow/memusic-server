@@ -39,7 +39,7 @@ public enum FFmpeg {
     public static func probe(_ url: URL) -> Probe? {
         let out = run("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries",
                                   "stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,bit_rate:format=duration,bit_rate:format_tags:stream_tags",
-                                  "-of", "json", url.path])
+                                  "-of", "json", url.path], within: 30)
         guard out.status == 0 else { return nil }
         struct Output: Decodable {
             struct Stream: Decodable {
@@ -89,7 +89,8 @@ public enum FFmpeg {
 
     /// Runs a tool found on PATH. stderr is thrown away (the tools run with -v error), so it can never fill a pipe
     /// while stdout is being read.
-    static func run(_ tool: String, _ args: [String]) -> Output {
+    /// `within`: stopped after so many seconds, for what should be done at once.
+    static func run(_ tool: String, _ args: [String], within seconds: Double? = nil) -> Output {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = [tool] + args
@@ -98,6 +99,9 @@ public enum FFmpeg {
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return Output(status: -1, data: Data()) }
+        let pid = p.processIdentifier, late = DispatchWorkItem { kill(pid, SIGKILL) }
+        if let seconds { DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: late) }
+        defer { late.cancel() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return Output(status: p.terminationStatus, data: data)
