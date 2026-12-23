@@ -415,8 +415,13 @@ server someone else has to pair with (App Review). Leave it empty otherwise.
 
 Each track is decoded (the first two minutes) and its averaged spectrum examined. MP3 encoders throw away everything
 above a cutoff (about 16 kHz at 128k, about 20 kHz at 320k), and converting to FLAC can't bring it back. So a fake
-shows a cliff: 30 dB or more lost within 500 Hz, then a flat floor. Real recordings roll off gradually, even quiet
-1970s analog ones. A 96 kHz file with nothing above 25 kHz is a CD master resampled up, which is flagged but kept.
+shows a cliff: a sudden fall, then a flat floor all the way up. How far it falls depends on the song (in a quiet one,
+noise hides most of it), so the shape decides, not the depth. Real recordings roll off gradually, even quiet 1970s
+analog ones. MP3 V0, AAC 256 and Ogg keep nearly all of the treble and leave no cliff, so a file without one gets a second
+check. Those encoders cut sound into blocks and round each one, and that survives converting to FLAC: redo the encoder's
+own transform at the right starting sample and the zeros it left come back. This takes a second or so per song. The two
+together can't catch everything (some Opus, anything resampled in between), and a release that was itself made from a
+lossy file looks like a fake in every copy. A 96 kHz file with nothing above 25 kHz is a CD master resampled up, which is flagged but kept.
 A FLAC whose blocks are shorter than 192 samples (ffmpeg's default when it converts from MP3) can't be decoded by the
 iPhone, so it's rejected too.
 

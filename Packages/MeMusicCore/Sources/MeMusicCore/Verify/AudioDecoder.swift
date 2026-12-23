@@ -1,13 +1,17 @@
 import Foundation
 
-/// The start of a file as one channel of samples, for the spectrum.
+/// The start of a file, for the spectrum and the block grid.
 public struct DecodedAudio: Sendable {
     /// The channels summed (not averaged: only relative levels are used).
     public var samples: [Float]
+    /// The first one or two channels by themselves, full scale ±1. Empty above `BlockGrid.highestRate`, where nothing
+    /// looks at them and they'd be large.
+    public var channels: [[Float]]
     public var sampleRate: Double
 
-    public init(samples: [Float], sampleRate: Double) {
+    public init(samples: [Float], channels: [[Float]] = [], sampleRate: Double) {
         self.samples = samples
+        self.channels = channels
         self.sampleRate = sampleRate
     }
 }
@@ -15,8 +19,8 @@ public struct DecodedAudio: Sendable {
 /// Turns a file into samples. Returning nil means "won't play": that's the playability half of the check, so a
 /// decoder should refuse whatever the iPhone's decoder would refuse.
 public protocol AudioDecoder: Sendable {
-    /// Up to the first `seconds` of `url`, mixed to mono, or nil when it can't be decoded.
-    func decodeMono(_ url: URL, seconds: Double) -> DecodedAudio?
+    /// Up to the first `seconds` of `url`, or nil when it can't be decoded.
+    func decode(_ url: URL, seconds: Double) -> DecodedAudio?
 }
 
 #if canImport(AVFoundation) && canImport(Accelerate)
@@ -27,7 +31,7 @@ import AVFoundation
 public struct AVFoundationDecoder: AudioDecoder {
     public init() {}
 
-    public func decodeMono(_ url: URL, seconds: Double) -> DecodedAudio? {
+    public func decode(_ url: URL, seconds: Double) -> DecodedAudio? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let format = file.processingFormat
         let rate = format.sampleRate
@@ -40,7 +44,8 @@ public struct AVFoundationDecoder: AudioDecoder {
         let length = Int(buffer.frameLength), count = Int(buffer.format.channelCount)
         var mono = [Float](repeating: 0, count: length)
         for c in 0 ..< count { vDSP_vadd(mono, 1, channels[c], 1, &mono, 1, vDSP_Length(length)) }
-        return DecodedAudio(samples: mono, sampleRate: rate)
+        let single = rate > BlockGrid.highestRate ? [] : (0 ..< min(2, count)).map { Array(UnsafeBufferPointer(start: channels[$0], count: length)) }
+        return DecodedAudio(samples: mono, channels: single, sampleRate: rate)
     }
 }
 #endif

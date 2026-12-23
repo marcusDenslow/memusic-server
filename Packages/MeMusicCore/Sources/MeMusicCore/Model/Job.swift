@@ -120,6 +120,8 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
         /// `Verifier.Report.levels`: dB against the 10–12 kHz reference, every 500 Hz from 500 Hz up.
         public var levels: [Float]?
         public var sampleRate: Double?
+        /// The encoder's blocks, for a fake they gave away. nil otherwise, or from an older server.
+        public var blocks: Blocks?
         /// What the song really is, by its sound (AcoustID), against what its tags say. nil: not checked (no
         /// AcoustID key on the server, or an older server).
         public var heard: Heard?
@@ -130,6 +132,19 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
             self.verdict = verdict
             self.levels = levels
             self.sampleRate = sampleRate
+        }
+    }
+
+    /// Where a lossy encoder's blocks start (`BlockGrid`).
+    public struct Blocks: Codable, Hashable, Sendable {
+        /// "MP3", "AAC", "Ogg"
+        public var codec: String
+        /// How much each possible start stands out, in 64 bars. The real one towers over the others.
+        public var starts: [Float]
+
+        public init(codec: String, starts: [Float]) {
+            self.codec = codec
+            self.starts = starts
         }
     }
 

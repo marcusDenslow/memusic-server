@@ -483,7 +483,8 @@ public actor Pipeline {
         let audio = Self.audioFiles(in: folder(id))
         records[i].job.checks = audio.map { Job.TrackCheck(name: $0.lastPathComponent, state: "waiting") }
         note(i, "check", "Checking \(audio.count) \(audio.count == 1 ? "track" : "tracks"), one at a time: decode the first two minutes, "
-            + "average the spectrum, look for a cliff. An MP3 turned into FLAC still has the cutoff the MP3 encoder made."
+            + "average the spectrum, look for a cliff. An MP3 turned into FLAC still has the cutoff the MP3 encoder made. "
+            + "If there's no cliff, look for the blocks an MP3, AAC or Ogg encoder rounds sound in."
             + (songCheck != nil ? " Then listen to each: is it the song its tags say? (AcoustID, by its sound.)" : ""))
         if let songCheckOff { note(i, "check", "Not checking the songs are what they say: \(songCheckOff).") }
         save()
@@ -553,6 +554,7 @@ public actor Pipeline {
         records[i].job.checks?[n].state = "done"
         records[i].job.checks?[n].verdict = verdict
         records[i].job.checks?[n].levels = report.levels
+        records[i].job.checks?[n].blocks = report.grid.map { Job.Blocks(codec: $0.codec.rawValue, starts: $0.starts) }
         records[i].job.checks?[n].sampleRate = report.sampleRate > 0 ? report.sampleRate : nil
         note(i, "check", "\(name): \(Self.explain(verdict, report))")
     }
@@ -560,7 +562,8 @@ public actor Pipeline {
     /// What a track's check found, in words for the request's story.
     static func explain(_ verdict: Verdict, _ report: Verifier.Report) -> String {
         switch verdict {
-        case .lossless: "the highs fade out gradually, with no cliff anywhere below \(AudioFormat.khz(min(report.sampleRate / 2, 48000))) kHz. Really lossless."
+        case .lossless: "the highs fade out gradually, with no cliff anywhere below \(AudioFormat.khz(min(report.sampleRate / 2, 48000))) kHz, and no trace of an encoder's blocks. No sign of a fake."
+        case .transcode where report.grid != nil: "no cliff, but the sound is rounded in blocks that all line up, the way \(report.grid?.codec.rawValue ?? "lossy") encoding does it. No recording has that by itself: a fake."
         case let .transcode(khz): "everything above \(AudioFormat.khz(khz * 1000)) kHz drops off a cliff into a flat floor. That's the cutoff an \(Verifier.likelySource(khz)) encoder leaves: a fake."
         case .upsampled: "nothing at all above 25 kHz. A CD master saved at a hi-res rate: real, but not hi-res."
         case .unplayable: "the iPhone's decoder can't read it."
@@ -577,12 +580,15 @@ public actor Pipeline {
             records[i].job.checks?[n].state = "skipped"
         }
         let misheard = verdict.isRejected ? nil : SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
-        log("job \(id): \(verdict.label)\(misheard.map { ", but \($0)" } ?? "")")
+        // A fake known by its blocks: say whose they are.
+        let found = verdict == .transcode(Verifier.noCliff) ? records[i].job.checks?.first { $0.blocks != nil }?.label : nil
+        let label = found ?? verdict.label
+        log("job \(id): \(label)\(misheard.map { ", but \($0)" } ?? "")")
         if verdict.isRejected || misheard != nil {
             let user = records[i].job.user, auth = auth
             Task { await auth.count(user, .rejected) }
             try? FileManager.default.removeItem(at: folder(id))
-            await next(id, because: misheard ?? verdict.label, rejected: true)
+            await next(id, because: misheard ?? label, rejected: true)
             return
         }
         let heard = (records[i].job.checks ?? []).compactMap(\.heard)
@@ -676,6 +682,7 @@ public actor Pipeline {
         records[i].job.checks?[n].state = "done"
         records[i].job.checks?[n].verdict = verdict
         records[i].job.checks?[n].levels = report.levels
+        records[i].job.checks?[n].blocks = report.grid.map { Job.Blocks(codec: $0.codec.rawValue, starts: $0.starts) }
         records[i].job.checks?[n].sampleRate = report.sampleRate > 0 ? report.sampleRate : nil
         records[i].job.checks?[n].heard = heard
         note(i, "check", "\(name): \(Self.explain(verdict, report))")
@@ -692,8 +699,9 @@ public actor Pipeline {
             if r.job.state == .downloading { await sources[r.offer.candidate.source]?.cancel(r.offer) }
             let user = r.job.user, auth = auth
             Task { await auth.count(user, .rejected) }
-            log("job \(id): \(name) is \(misheard ?? verdict.label), dropping this copy")
-            await next(id, because: misheard ?? verdict.label, rejected: true)
+            let label = report.grid.map { "Fake · likely \($0.codec.rawValue)" } ?? verdict.label
+            log("job \(id): \(name) is \(misheard ?? label), dropping this copy")
+            await next(id, because: misheard ?? label, rejected: true)
             save()
             return false
         }

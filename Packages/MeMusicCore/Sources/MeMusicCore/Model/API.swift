@@ -371,6 +371,11 @@ public extension Verdict {
     }
 }
 
+public extension Job.TrackCheck {
+    /// The verdict's wording, naming the encoder when its blocks gave it away.
+    var label: String? { blocks.map { "Fake · likely \($0.codec)" } ?? verdict?.label }
+}
+
 // MARK: - Playlist import
 
 /// How to choose between copies of a song when importing a whole playlist.

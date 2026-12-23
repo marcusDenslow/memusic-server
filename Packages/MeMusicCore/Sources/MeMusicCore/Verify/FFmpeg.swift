@@ -118,7 +118,7 @@ public enum FFmpeg {
 public struct FFmpegDecoder: AudioDecoder {
     public init() {}
 
-    public func decodeMono(_ url: URL, seconds: Double) -> DecodedAudio? {
+    public func decode(_ url: URL, seconds: Double) -> DecodedAudio? {
         let rate: Double
         if url.pathExtension.lowercased() == "flac" {
             guard let info = FLACReader.read(url), info.minBlockSize >= FFmpeg.appleMinimumBlockSize else { return nil }
@@ -128,13 +128,16 @@ public struct FFmpegDecoder: AudioDecoder {
             rate = probe.sampleRate
         }
         guard rate > 0 else { return nil }
+        let stereo = rate <= BlockGrid.highestRate
         let out = FFmpeg.run("ffmpeg", ["-nostdin", "-v", "error", "-i", url.path, "-map", "0:a:0", "-t", String(seconds),
-                                        "-ac", "1", "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"])
+                                        "-ac", stereo ? "2" : "1", "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"])
         guard out.status == 0, !out.data.isEmpty else { return nil }
         let samples = out.data.withUnsafeBytes { raw in
             Array(raw.bindMemory(to: Float.self).prefix(out.data.count / MemoryLayout<Float>.size))
         }
-        return DecodedAudio(samples: samples, sampleRate: rate)
+        guard stereo else { return DecodedAudio(samples: samples, sampleRate: rate) }
+        let channels = (0 ..< 2).map { side in stride(from: side, to: samples.count - 1 + side, by: 2).map { samples[$0] } }
+        return DecodedAudio(samples: zip(channels[0], channels[1]).map(+), channels: channels, sampleRate: rate)
     }
 }
 #endif

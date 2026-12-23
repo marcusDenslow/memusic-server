@@ -14,14 +14,21 @@ import Foundation
 ///     MP3 320       -11   -13     -24    -74   -75     cliff at 20–20.5 kHz
 ///     MP3 128       -16   -67     -68    -68   -68     cliff at 16.5–17 kHz
 ///
-/// AAC sources from encoders that keep everything to 22 kHz have no cliff and pass; MP3 fakes are the common case.
+/// How far down the floor is depends on the song: 60–80 dB in a loud one, 33–45 dB in a quiet one, where noise covers
+/// the rest. So the cliff's shape decides, not its depth (see `cliff`).
+///
+/// MP3 V0, AAC 256 and Ogg keep nearly all of the treble and mostly leave no cliff. A file without one is searched for
+/// the blocks an encoder works in instead: see `BlockGrid`.
+///
+/// Neither catches everything (Opus without a cliff, anything resampled after the encoder), and a release that was
+/// itself made from a lossy file looks like a fake in every copy.
 ///
 /// Decoding and the FFT are behind `AudioDecoder` and `SpectrumAnalyzer`. `check(_:lossless:)` uses AVFoundation and
 /// Accelerate on Apple platforms, ffmpeg (plus the FLAC block-size rule) and `SwiftSpectrum` on Linux.
 public enum Verifier {
     public enum Result: Equatable, Sendable {
         case lossless
-        case cutoff(Double) // kHz where the cliff is
+        case cutoff(Double) // kHz where the cliff is, or `noCliff`
         case upsampled // hi-res file with nothing above ~25 kHz: a CD master at a bigger rate
         case unplayable // the decoder refuses it, so meMusic can't play it
     }
@@ -55,7 +62,14 @@ public enum Verifier {
         /// nil when the spectrum wasn't looked at (a lossy file, or one that won't decode).
         public var levels: [Float]?
         public var sampleRate: Double
+        /// The encoder's blocks, when they're what gave a fake away.
+        public var grid: BlockGrid.Match?
     }
+
+    /// What `cutoff` and `Verdict.transcode` hold for a fake known by its blocks, not by a cliff: 22.05 kHz, the top of
+    /// a CD, so nothing is missing. A number, because apps from before this only know a fake by its kHz.
+    public static let noCliff = 22.05
+    public static func hasCliff(_ khz: Double) -> Bool { khz < 21.5 }
 
     public static let curveStep: Double = 500
 
@@ -74,14 +88,19 @@ public enum Verifier {
     }
 
     static func report(_ url: URL, lossless: Bool, decoder: some AudioDecoder, analyzer: some SpectrumAnalyzer) -> Report {
-        guard let audio = decoder.decodeMono(url, seconds: seconds), audio.samples.count > 8192 else {
+        guard let audio = decoder.decode(url, seconds: seconds), audio.samples.count > 8192 else {
             return Report(result: .unplayable, levels: nil, sampleRate: 0)
         }
         guard lossless, let db = analyzer.spectrum(audio.samples, size: fftSize) else {
             return Report(result: .lossless, levels: nil, sampleRate: audio.sampleRate)
         }
-        return Report(result: judge(db, sampleRate: audio.sampleRate), levels: curve(db, sampleRate: audio.sampleRate),
-                      sampleRate: audio.sampleRate)
+        var report = Report(result: judge(db, sampleRate: audio.sampleRate), levels: curve(db, sampleRate: audio.sampleRate),
+                            sampleRate: audio.sampleRate)
+        if report.result == .lossless, let grid = BlockGrid.find(audio.channels) {
+            report.result = .cutoff(noCliff)
+            report.grid = grid
+        }
+        return report
     }
 
     /// The spectrum as the verdict sees it: 250 Hz-wide averages relative to the 10–12 kHz reference.
@@ -107,14 +126,7 @@ public enum Verifier {
         let reference = (level(10000) + level(11000) + level(12000)) / 3
         func rel(_ hz: Double) -> Float { level(hz) - reference }
 
-        // A cliff: ≥30 dB lost across 500 Hz, landing ≥45 dB below the reference, and flat (±6 dB) above it.
-        let top = min(rate / 2 - 500, 21500.0)
-        for edge in stride(from: 15000.0, through: top - 500, by: 250) {
-            let before = rel(edge - 250), after = rel(edge + 250)
-            guard before - after >= 30, after <= -45 else { continue }
-            let floor = stride(from: edge + 250, through: top, by: 250).map(rel)
-            if let lo = floor.min(), let hi = floor.max(), hi - lo <= 6 { return .cutoff(edge / 1000) }
-        }
+        if let edge = cliff(rel, top: min(rate / 2 - 500, 21500)) { return .cutoff(edge / 1000) }
 
         // Hi-res: a CD master resampled up leaves essentially nothing above ~25 kHz.
         if rate >= 88200 {
@@ -124,13 +136,43 @@ public enum Verifier {
         return .lossless
     }
 
+    /// Where the sound drops off a cliff into a flat floor, in Hz. `rel` is the level at a frequency, `top` the highest
+    /// one worth looking at. Either of two shapes counts:
+    ///
+    /// - Sharp and deep: ≥30 dB lost across 500 Hz, landing ≥45 dB below the reference, and flat (±3 dB) from there up.
+    /// - Any depth: everything from 500 Hz above the edge up is ≥15 dB below the level 500 Hz under it, and dead flat
+    ///   (±1.5 dB). In a quiet song the noise floor is only 33–45 dB down, so how deep the cliff goes says little; that
+    ///   the fall stops dead does. Music fading out keeps falling, a few dB per kHz. A fall of ≥40 dB may land on a
+    ///   rougher floor (±6 dB): that far down, digital silence and the last of the slope wobble.
+    static func cliff(_ rel: (Double) -> Float, top: Double) -> Double? {
+        func floor(from hz: Double) -> (high: Float, spread: Float)? {
+            let levels = stride(from: hz, through: top, by: 250).map(rel)
+            guard let low = levels.min(), let high = levels.max() else { return nil }
+            return (high, high - low)
+        }
+        for edge in stride(from: 15000.0, through: top - 500, by: 250) {
+            let after = rel(edge + 250)
+            if rel(edge - 250) - after >= 30, after <= -45, let floor = floor(from: edge + 250), floor.spread <= 6 { return edge }
+
+            // At least 1 kHz of floor, so a slope's last step at the very top isn't taken for one.
+            guard edge + 1250 <= top, let floor = floor(from: edge + 500) else { continue }
+            let drop = rel(edge - 500) - floor.high
+            if (drop >= 15 && floor.spread <= 3) || (drop >= 40 && floor.spread <= 12) {
+                // The first edge that fits can sit just under the real one: name the steepest spot.
+                return stride(from: edge - 250, through: edge + 250, by: 250).max { rel($0 - 250) - rel($0 + 250) < rel($1 - 250) - rel($1 + 250) }
+            }
+        }
+        return nil
+    }
+
     /// Where the cliff is → the bitrate whose encoder low-pass puts it there (LAME: 128k ≈ 17 kHz, 320k ≈ 20.5 kHz).
     public static func likelySource(_ khz: Double) -> String {
         switch khz {
         case ..<17.5: "MP3 128"
         case ..<19: "MP3 160–192"
         case ..<20: "MP3 256 / V0"
-        default: "MP3 320"
+        case ..<21.5: "MP3 320"
+        default: "MP3, AAC or Ogg"
         }
     }
 }

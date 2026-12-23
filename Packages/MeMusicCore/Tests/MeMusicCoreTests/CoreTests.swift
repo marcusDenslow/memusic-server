@@ -166,9 +166,89 @@ private func spectrum(rate: Double, _ level: (Double) -> Float) -> [Float] {
     #expect(Verifier.judge(db, sampleRate: 44100) == .lossless)
 }
 
+/// A spectrum through these levels, 250 Hz apart from 15 kHz up; level below that, and the last one held to the top.
+private func spectrum(from15k levels: [Float]) -> [Float] {
+    spectrum(rate: 44100) { hz in hz < 14875 ? 0 : levels[min(levels.count - 1, Int((hz - 14875) / 250))] }
+}
+
+@Test func judgeFindsCliffWithATail() {
+    // Measured on a real fake: the last of the slope isn't the floor, and it used to pass for it.
+    let db = spectrum(from15k: [-8, -7, -8, -16, -38, -66, -73, -79, -79, -79, -79, -79, -77, -79, -79, -79, -79, -76, -79])
+    guard case let .cutoff(khz) = Verifier.judge(db, sampleRate: 44100) else { Issue.record("no cliff found"); return }
+    #expect(abs(khz - 16) <= 0.25)
+    #expect(Verifier.likelySource(khz) == "MP3 128")
+}
+
+@Test func judgeFindsCliffInAQuietSong() {
+    // Noise covers everything 33 dB down, so the cliff ends there: a quiet song through MP3 128.
+    let db = spectrum(from15k: [0, -1, -3, -2, 0, -1, -4, -18, -33])
+    guard case let .cutoff(khz) = Verifier.judge(db, sampleRate: 44100) else { Issue.record("no cliff found"); return }
+    #expect(abs(khz - 16.75) <= 0.25)
+}
+
+@Test func judgePassesAFadeIntoHiss() {
+    // Falls 7 dB per kHz, then tape hiss: flat above 19 kHz, but no cliff on the way there.
+    let db = spectrum(rate: 44100) { hz in hz < 14000 ? 0 : max(-35, -Float((hz - 14000) / 1000) * 7) }
+    #expect(Verifier.judge(db, sampleRate: 44100) == .lossless)
+    // Still falling at the top: the last steep step has no floor after it.
+    let steep = spectrum(rate: 44100) { hz in hz < 20000 ? -10 : -10 - Float((hz - 20000) / 1000) * 25 }
+    #expect(Verifier.judge(steep, sampleRate: 44100) == .lossless)
+}
+
 @Test func judgeFindsUpsampled() {
     let db = spectrum(rate: 96000) { hz in hz < 22000 ? -20 - Float(hz / 2000) : -130 }
     #expect(Verifier.judge(db, sampleRate: 96000) == .upsampled)
+}
+
+/// Noise through AAC's transform and back, its lines rounded to multiples of `step` (nil: left alone), as 16-bit samples
+/// that start `skipping` samples into the first block.
+private func encoded(blocks: Int, step: Float?, skipping: Int) -> [Float] {
+    let n = 1024
+    var random = SystemRandomNumberGenerator()
+    let wave = (0 ..< 8 * n).map { Float(cos(Double.pi * Double($0) / Double(4 * n))) }
+    let window = (0 ..< 2 * n).map { Float(sin(Double.pi * (Double($0) + 0.5) / Double(2 * n))) }
+    var out = [Float](repeating: 0, count: (blocks + 1) * n)
+    for block in 0 ..< blocks {
+        // A block's lines are independent noise, so making them up is the same as transforming noise.
+        var sum = [Float](repeating: 0, count: 2 * n)
+        for k in stride(from: 100, to: 740, by: 1) {
+            var line = Float.random(in: -300 ... 300, using: &random)
+            if let step { line = (line / step).rounded() * step }
+            if line == 0 { continue }
+            // cos(π/1024·(i + ½ + 512)(k + ½)), in steps of π/4096.
+            var angle = (2 * k + 1) * (2 * 0 + 1 + n), i = 0
+            let turn = 2 * (2 * k + 1)
+            while i < 2 * n {
+                sum[i] += line * wave[angle & (8 * n - 1)]
+                angle += turn
+                i += 1
+            }
+        }
+        for i in 0 ..< 2 * n { out[block * n + i] += sum[i] * window[i] * Float(2 / Double(n)).squareRoot() }
+    }
+    return out.dropFirst(skipping).map { $0.rounded() / 32768 }
+}
+
+@Test func blocksGiveAnEncoderAway() throws {
+    let fake = try #require(BlockGrid.best([encoded(blocks: 8, step: 250, skipping: 333)], blocks: 2))
+    #expect(fake.codec == .aac)
+    #expect(fake.score >= BlockGrid.threshold)
+    #expect(fake.starts.count == 64 && fake.starts.max() == fake.score)
+    // The same made-up music, not rounded.
+    let real = try #require(BlockGrid.best([encoded(blocks: 8, step: nil, skipping: 333)], blocks: 2))
+    #expect(real.score < BlockGrid.threshold)
+    #expect(BlockGrid.best([[Float](repeating: 0, count: 44100)]) == nil)
+    #expect(BlockGrid.find([]) == nil)
+}
+
+@Test func aFakeWithoutACliffSaysSo() {
+    #expect(Verdict.transcode(Verifier.noCliff).label == "Fake · likely MP3, AAC or Ogg")
+    var check = Job.TrackCheck(name: "a.flac", state: "done", verdict: .transcode(Verifier.noCliff))
+    #expect(check.label == "Fake · likely MP3, AAC or Ogg")
+    check.blocks = Job.Blocks(codec: "AAC", starts: [1, 90])
+    #expect(check.label == "Fake · likely AAC")
+    #expect(!Verifier.hasCliff(Verifier.noCliff))
+    #expect(Verifier.hasCliff(20.5))
 }
 
 #if canImport(AVFoundation) && canImport(Accelerate)
