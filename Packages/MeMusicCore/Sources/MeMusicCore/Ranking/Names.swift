@@ -55,6 +55,26 @@ public enum Names {
         return (folderArtist, base)
     }
 
+    /// Whose song it is: the artist without the guests. "Mira Vale feat. Halden", "Mira Vale (ft. Halden)" → "Mira Vale".
+    /// A plain "&" or "," isn't cut by itself, as it may be part of the name (Simon & Garfunkel; Tyler, The Creator):
+    /// only when what's before it is the album's artist.
+    public static func lead(_ artist: String, albumArtist: String? = nil) -> String {
+        let cut = artist.replacing(#/\s*[\(\[]?\s*\b(?:feat\.?|ft\.?|featuring)\s.*$/#.ignoresCase(), with: "")
+            .trimmingCharacters(in: .whitespaces)
+        let name = cut.isEmpty ? artist : cut
+        if let album = albumArtist?.trimmingCharacters(in: .whitespaces), !album.isEmpty,
+           let start = name.range(of: album, options: [.anchored, .caseInsensitive, .diacriticInsensitive]),
+           name[start.upperBound...].prefixMatch(of: #/\s*[,;\/&]|\s+(?:x|and|with|vs\.?)\s/#.ignoresCase()) != nil {
+            return String(name[start])
+        }
+        return name
+    }
+
+    /// An album by many: "Various Artists" and the other ways of writing it. Nobody's name.
+    public static func isVarious(_ artist: String) -> Bool {
+        ["variousartists", "various", "va", "verschiedeneinterpreten", "diverseartister", "artistesdivers", "variosartistas"].contains(key(artist))
+    }
+
     /// Lowercase letters and digits only: for comparing names written differently.
     public static func key(_ s: String) -> String {
         s.lowercased().filter { $0.isLetter || $0.isNumber }

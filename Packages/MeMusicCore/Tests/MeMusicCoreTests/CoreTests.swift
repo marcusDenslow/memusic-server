@@ -21,6 +21,38 @@ func folderNames(raw: String, artist: String?, album: String, year: String?) {
     #expect(Names.song("Cocteau Twins - Iceblink Luck.flac", folderArtist: nil) == ("Cocteau Twins", "Iceblink Luck"))
 }
 
+@Test(arguments: [
+    ("Mira Vale", nil, "Mira Vale"),
+    ("Mira Vale feat. Halden", nil, "Mira Vale"),
+    ("Mira Vale (ft. Halden & Juno Park)", nil, "Mira Vale"),
+    ("Mira Vale Featuring Halden", nil, "Mira Vale"),
+    // Not cut on a guess: these are names.
+    ("Simon & Garfunkel", nil, "Simon & Garfunkel"),
+    ("Tyler, The Creator", nil, "Tyler, The Creator"),
+    ("Little Feat", nil, "Little Feat"),
+    ("Defeater", nil, "Defeater"),
+    // The album says who it is.
+    ("Mira Vale, Halden", "Mira Vale", "Mira Vale"),
+    ("Mira Vale & Halden", "Mira Vale", "Mira Vale"),
+    ("Mira Vale x Halden", "Mira Vale", "Mira Vale"),
+    ("Mira Valentine", "Mira Vale", "Mira Valentine"),
+    ("Tyler, The Creator", "Tyler, The Creator", "Tyler, The Creator"),
+    ("Halden", "Various Artists", "Halden"),
+])
+func leadArtist(artist: String, album: String?, lead: String) {
+    #expect(Names.lead(artist, albumArtist: album) == lead)
+}
+
+@Test func yearInADate() {
+    #expect(TrackMeta.year("1997") == 1997)
+    #expect(TrackMeta.year("1997-06-16") == 1997)
+    #expect(TrackMeta.year("19970616") == 1997)
+    #expect(TrackMeta.year("16/06/1997") == 1997)
+    #expect(TrackMeta.year("0000") == nil)
+    #expect(TrackMeta.year("") == nil)
+    #expect(TrackMeta.year(nil) == nil)
+}
+
 // MARK: M3U
 
 private func track(_ id: String, _ title: String?, _ artist: String?, _ seconds: Double) -> Track {
