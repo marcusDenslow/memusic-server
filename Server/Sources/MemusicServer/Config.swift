@@ -16,6 +16,8 @@ import Foundation
 ///     MEMUSIC_REVIEW_CODE   a pairing code that never expires, for a demo server (App Review); leave unset otherwise
 ///     MEMUSIC_SITE_URL      the meMusic website ("https://memusic.example"): invites go through its join page, which
 ///                           opens the app or offers the App Store. Unset: invites use this server's own page
+///     MEMUSIC_SOURCE_URL    where the code this server runs can be downloaded, shown to everyone who uses it. Changed the
+///                           server? Point it at your version: the AGPL asks for that. Unset: the original's address
 ///     MEMUSIC_PLUGINS       source plugins, comma-separated <id>=<url>: "bandcamp=http://memusic-bandcamp:8485"
 ///     MEMUSIC_PLUGIN_<ID>   the same, one per variable (what a plugin's compose file sets): MEMUSIC_PLUGIN_BANDCAMP=http://…
 ///     MEMUSIC_PLUGIN_KEY    shared with the plugins; every call to them carries it
@@ -45,6 +47,8 @@ public struct ServerConfig: Sendable {
     public var ntfyURL: String?
     /// MEMUSIC_SITE_URL: the meMusic website, for invite links.
     public var siteURL: String?
+    /// MEMUSIC_SOURCE_URL: where this server's code is.
+    public var sourceURL: String = ServerConfig.originalSource
     /// The application's AcoustID key (built in, or MEMUSIC_ACOUSTID_APP) and the owner's own (MEMUSIC_ACOUSTID_KEY).
     public var acoustIDApp: String?
     public var acoustIDUser: String?
@@ -59,6 +63,9 @@ public struct ServerConfig: Sendable {
     public var exposure: String?
 
     public enum JoinMode: String, Sendable { case off, ask, open }
+
+    /// The unchanged server's code.
+    public static let originalSource = "https://github.com/marcusDenslow/memusic-server"
 
     /// Open joining only where nothing from the internet can reach the server: anywhere else, the owner asks first.
     public var joinMode: JoinMode { effective(join) }
@@ -95,6 +102,8 @@ public struct ServerConfig: Sendable {
             spotifyClientID: env["MEMUSIC_SPOTIFY_CLIENT_ID"].flatMap { $0.isEmpty ? nil : $0 },
             ntfyURL: env["MEMUSIC_NTFY_URL"].flatMap { $0.hasPrefix("http") ? $0 : nil },
             siteURL: env["MEMUSIC_SITE_URL"].flatMap { $0.hasPrefix("https://") ? $0 : nil },
+            sourceURL: env["MEMUSIC_SOURCE_URL"].map { $0.trimmingCharacters(in: .whitespaces) }
+                .flatMap { $0.hasPrefix("https://") || $0.hasPrefix("http://") ? $0 : nil } ?? originalSource,
             acoustIDApp: (env["MEMUSIC_ACOUSTID_APP"].flatMap { $0.isEmpty ? nil : $0 } ?? SongCheck.builtInAppKey)
                 .trimmingCharacters(in: .whitespaces).nilIfEmpty,
             acoustIDUser: env["MEMUSIC_ACOUSTID_KEY"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,

@@ -27,6 +27,9 @@ public struct ServerInfo: Codable, Sendable {
     /// them in) or "open" (in at once). Only told to a caller without a token on the local network; nil otherwise,
     /// and from servers before 0.6.
     public var join: String?
+    /// Where the code this server runs can be downloaded (AGPL-3.0, section 13). Told to every caller, paired or not;
+    /// nil from servers that don't say.
+    public var source: String?
 
     public struct SourceState: Codable, Sendable {
         public var id: String

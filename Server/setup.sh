@@ -213,6 +213,7 @@ plugin_key="$(get MEMUSIC_PLUGIN_KEY)"
 tz="$(get TZ)"; [ -n "$tz" ] || tz="$({ cat /etc/timezone 2>/dev/null || readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'; } || true)"
 review="$(get MEMUSIC_REVIEW_CODE)"
 site="$(get MEMUSIC_SITE_URL)"
+source_url="$(get MEMUSIC_SOURCE_URL)"
 extra_plugins="$(get MEMUSIC_PLUGINS)"
 plugin_dirs_setting="$(get PLUGIN_DIRS)"
 
@@ -237,6 +238,7 @@ MEMUSIC_SPOTIFY_CLIENT_ID='$spotify'
 MEMUSIC_ACOUSTID_KEY='$acoustid'
 MEMUSIC_ACOUSTID_APP='$acoustid_app'
 MEMUSIC_SITE_URL='$site'
+MEMUSIC_SOURCE_URL='$source_url'
 TZ='${tz:-UTC}'
 ENV
 cat "$plugin_env" >> .env

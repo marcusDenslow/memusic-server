@@ -110,6 +110,7 @@ public enum MemusicServer {
             // A phone on the Wi-Fi also hears whether it may ask to join.
             if case .nobody = await auth.caller(request.bearer) {
                 var info = ServerInfo(name: config.name, version: version, sources: [])
+                info.source = config.sourceURL
                 let joining = await joins.mode
                 if joining != .off, JoinGate.isLocal(ip: context.remoteIP, headers: request.headerDictionary) {
                     info.join = joining.rawValue
@@ -120,6 +121,7 @@ public enum MemusicServer {
             var status: [SourceStatus] = []
             for source in sources { status.append(await source.status()) }
             info.status = status
+            info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
             info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names"] + (await joins.mode == .off ? [] : ["join"])

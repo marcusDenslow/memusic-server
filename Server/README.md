@@ -214,7 +214,7 @@ paired through it then can't reach the server any more. If it has changed, put t
 in `.env`, run `docker compose up -d`, and send new invites.
 
 The public address goes first in `MEMUSIC_URLS` (the phone uses the first that answers), and invites carry only it.
-Without a token the server answers only its name and version, the invite page and pairing (five wrong codes a minute
+Without a token the server answers only its name, version and where its code is, the invite page and pairing (five wrong codes a minute
 and everyone waits).
 
 Your own nginx, inside the HTTPS `server` block of a host you already have:
@@ -322,6 +322,12 @@ The libraries are downloaded once and cached, so an update only recompiles: abou
 `data/config` is everything but the music, and phones' backups don't cover it: keep a copy. To go back to the version
 before, `docker compose down`, check out that version, put the copy back as `data/config` and run
 `docker compose up -d --build`.
+
+### If you change the server
+
+It's AGPL-3.0: whoever uses a server you've changed has to be able to get your version of its code. Put that somewhere
+they can reach (a public fork will do) and set `MEMUSIC_SOURCE_URL='https://…'` in `.env`. The app links to it in
+Settings → Servers, and so does the invite page. Unchanged, it links to this repository by itself.
 
 ## The song check (recommended)
 

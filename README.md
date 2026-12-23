@@ -44,10 +44,10 @@ It's Swift 6 on [Hummingbird](https://github.com/hummingbird-project/hummingbird
 
 and only build the container to check things before deploying. `swift test` runs the tests, in `Server/` and in `Packages/MeMusicCore/`. GitHub runs them on Linux for every change, and builds and starts the container.
 
-Pull requests are welcome. This repo is copied from a private one that has the app too, so I bring your change in there and it comes back with the next update, rather than being merged here.
+Pull requests are welcome. This repo is copied from a private one that has the app too, so I bring your change in there and it comes back with the next update, rather than being merged here. Some of this code is also in the app, so there's a short agreement to tick: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Sources are plugins. If you'd like it to pull from somewhere else (Navidrome, a Bandcamp collection, whatever you've got) you implement one protocol and add one line where the sources get registered. The long guide has the details.
 
 ## License
 
-AGPL-3.0. Use it, change it, run it. If you run a modified version for other people, share your changes.
+Copyright (C) 2026 marcusDenslow. [AGPL-3.0](LICENSE). Use it, change it, run it. If you run a modified version for other people, share your changes: set `MEMUSIC_SOURCE_URL` to where your code is, and the app and the invite page link to it.

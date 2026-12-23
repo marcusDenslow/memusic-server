@@ -23,6 +23,8 @@ services:
       MEMUSIC_REVIEW_CODE: ${MEMUSIC_REVIEW_CODE:-}
       MEMUSIC_SPOTIFY_CLIENT_ID: ${MEMUSIC_SPOTIFY_CLIENT_ID:-}
       MEMUSIC_SITE_URL: ${MEMUSIC_SITE_URL:-https://memusic.pages.dev}
+      # Where the code this server runs can be downloaded; the app and the invite page link to it. Only if you changed it.
+      MEMUSIC_SOURCE_URL: ${MEMUSIC_SOURCE_URL:-}
       # The built-in source: your own music, mounted read-only below. Empty = off.
       MEMUSIC_LIBRARY_PATHS: ${MEMUSIC_LIBRARY_PATHS:-}
       # Plugins not started by a compose file of their own: "id=http://host:8485,…". Usually empty.

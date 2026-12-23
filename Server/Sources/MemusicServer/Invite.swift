@@ -52,6 +52,7 @@ enum InvitePage {
           </div>
           <p class="bad" id="bad" hidden>This invite link is incomplete. Ask for a new one.</p>
           <p>Nothing happens when you tap the button? \(get(config)), then open this page again.</p>
+          <p>This server is free software: <a href="\(escape(config.sourceURL))">get its source code</a>.</p>
         </main>
         <script>
           const urls = \(urls.replacingOccurrences(of: "<", with: "\\u003c"));
