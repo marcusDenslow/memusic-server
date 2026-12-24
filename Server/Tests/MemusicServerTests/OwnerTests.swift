@@ -92,6 +92,40 @@ import Testing
         }
     }
 
+    /// Leaving from one's own phone: off the server with everything kept about them, and nobody else's touched. The owner can't.
+    @Test func leavingForGood() async throws {
+        let s = try JoinTests.server(JoinTests.open)
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let mine = try await Self.ownerPhone(s)
+        let theirs = try await Self.invited(s, "Ola"), tablet = try await Self.invited(s, "Ola"), other = try await Self.invited(s, "Kari")
+        await s.auth.setNtfy("Ola", "https://ntfy.sh/ola")
+        func kept(_ name: String) -> URL { s.config.music.appending(path: "backups/\(name)/phones/a.json") }
+        for name in ["Ola", "Kari"] {
+            try FileManager.default.createDirectory(at: kept(name).deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: kept(name))
+        }
+        let song = s.config.music.appending(path: "users/Ola/Album/song.flac")
+        try FileManager.default.createDirectory(at: song.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("music".utf8).write(to: song)
+        try await JoinTests.app(s).test(.router) { client async throws in
+            #expect(try await client.execute(uri: "/v1/me", method: .delete).status == .unauthorized)
+            #expect(try await client.execute(uri: "/v1/me", method: .delete, headers: Self.bearer(mine)).status == .badRequest)
+            #expect(try await client.execute(uri: "/v1/me", method: .delete, headers: Self.bearer(s.auth.adminToken)).status == .badRequest)
+            #expect(try await client.execute(uri: "/v1/me", method: .delete, headers: Self.bearer(theirs)).status == .noContent)
+            for token in [theirs, tablet] {
+                #expect(try await client.execute(uri: "/v1/jobs", method: .get, headers: Self.bearer(token)).status == .unauthorized)
+            }
+            #expect(try await client.execute(uri: "/v1/jobs", method: .get, headers: Self.bearer(other)).status == .ok)
+        }
+        #expect(await s.auth.ownerUsers(current: nil).map(\.name) == ["owner", "Kari"])
+        #expect(await s.auth.ntfy("Ola") == nil)
+        #expect(!FileManager.default.fileExists(atPath: kept("Ola").path))
+        #expect(FileManager.default.fileExists(atPath: kept("Kari").path))
+        #expect(FileManager.default.fileExists(atPath: song.path))
+        // Nobody else gets what's filed under it.
+        #expect(await JoinTests.status { try await JoinTests.ask(s, "ola") } == .conflict)
+    }
+
     /// Removed: their phones stop working and they're off the list, but the name stays taken, so nobody joining gets
     /// what they left behind. Inviting the name again brings them back.
     @Test func removingSomeone() async throws {

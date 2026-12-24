@@ -16,9 +16,12 @@ public actor Searches {
 
     private var sessions: [String: Session] = [:]
     private let sources: [any Source]
+    /// Sources that are somebody's own music already: the owner's folder.
+    nonisolated let owned: Set<String>
 
     public init(sources: [any Source]) {
         self.sources = sources
+        owned = Set(sources.filter { !$0.archivesDeliveries }.map(\.id))
     }
 
     public func start(_ query: String) -> SearchResults {
@@ -38,14 +41,16 @@ public actor Searches {
     public func results(_ id: String) -> SearchResults? { sessions[id].map(results) }
 
     /// The offer behind a candidate id, and what to fall back on: other copies from the same source first, then
-    /// matching results from the other sources.
-    func pick(_ candidateID: String) async -> (offer: Offer, source: any Source, alternates: [Offer])? {
+    /// matching results from the other sources. `own`: nothing out of the owner's folder, for someone who only keeps what
+    /// they got themselves (`KeepRule`).
+    func pick(_ candidateID: String, own: Bool = false) async -> (offer: Offer, source: any Source, alternates: [Offer])? {
         for session in sessions.values {
             for source in sources {
                 guard let offer = session.results[source.id]?.offers.first(where: { $0.candidate.id == candidateID }) else { continue }
+                if own, owned.contains(source.id) { return nil }
                 var alternates = await source.alternatives(to: offer)
                 let wanted = comparable(offer.candidate.title)
-                for other in sources where other.id != source.id {
+                for other in sources where other.id != source.id && !(own && owned.contains(other.id)) {
                     alternates += (session.results[other.id]?.offers ?? []).filter {
                         $0.candidate.kind == offer.candidate.kind && comparable($0.candidate.title) == wanted
                             && abs($0.candidate.files - offer.candidate.files) <= 1 && !$0.candidate.flags.contains(.tooSmall)

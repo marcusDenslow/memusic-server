@@ -165,6 +165,18 @@ are kept out. At most five requests a minute, and five waiting at once.
 Manage (Settings → Servers, your phone as the owner) also switches joining off, ask or open: that's kept on the
 server (`data/config/join.json`) over `MEMUSIC_JOIN` until you change it again.
 
+### Who may download what
+
+Everyone on the server can play everything on it. What they may copy to their phone is what they got there themselves: the
+server marks each album with whether it's the asker's to keep. Your own folders are yours, and each person has theirs.
+
+An app that keeps to this says so with every request (`Memusic-Keep: own`). It then gets a 403 for a download out of your own
+music, and requests, playlist imports and upgrades are never made from somebody else's copy: they find that person one of
+their own. Other clients see the marks and go on as before.
+
+If your music may be shared, let everyone download everything: Manage on your phone, or `MEMUSIC_DOWNLOADS=everyone` in `.env`
+(the phone's choice, kept in `data/config/downloads.json`, wins).
+
 ### The server from your phone
 
 Settings → Servers → **Manage** (the owner's phones only): everyone on the server with their priority, phones and
@@ -339,7 +351,8 @@ What it hears is held up against the file's tags:
 - **the same song** (a remaster's or single's title counts): fine.
 - **another song by the same artist**: a mislabelled track; noted, the copy stays.
 - **someone else's song**: a single song is thrown out like a fake, and so is an album where two or more tracks, and a
-  third of those AcoustID knows, are; the next copy is tried.
+  third of those AcoustID knows, are; the next copy is tried. What comes from your own library folder is only noted: it's
+  what you put there.
 - **not known** to AcoustID (rare records), or AcoustID unreachable: never counts against anything.
 
 The app's Show what's happening says what each track sounded like. To turn it on:
@@ -448,6 +461,8 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 | GET | `/v1/owner/imports` | the owner only: everyone's playlist imports, with whose each is |
 | GET / PUT | `/v1/owner/join` | the owner only: `{ mode }` off, ask or open, kept on the server over `MEMUSIC_JOIN` |
 | GET / PUT | `/v1/owner/retention` | the owner only: `{ days }`, or null to keep music for good; `GET ?days=N` says what N would delete now |
+| GET / PUT | `/v1/owner/downloads` | the owner only: `{ everyone }`, whether everyone may keep everything, over `MEMUSIC_DOWNLOADS` |
+| POST | `/v1/catalog/find` | `[{ title, artist, album, seconds }]` → the same songs as the server has them now, in that order (feature `keeps`) |
 | POST | `/v1/searches` | `{ query }` → results so far, with an `id` |
 | GET | `/v1/searches/{id}` | the whole ranked list so far; `done` once nobody else is answering |
 | POST | `/v1/jobs` | `{ candidate, playlist? }` → the job |

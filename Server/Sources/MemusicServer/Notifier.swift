@@ -27,7 +27,7 @@ public actor Notifier {
         guard job.importID == nil else { return }
         let what = [item.artist, item.format].compactMap { $0 }.joined(separator: " · ")
         await send(to: job.user, title: "\(item.title) is ready",
-                   message: (what.isEmpty ? "" : what + ". ") + "It comes over to your iPhone the next time meMusic is open.",
+                   message: (what.isEmpty ? "" : what + ". ") + "It comes over to your iPhone the next time Homespun is open.",
                    tags: ["musical_note"])
     }
 
@@ -40,14 +40,19 @@ public actor Notifier {
     /// command line.
     func joinRequest(user: String, device: String) async {
         await send(to: nil, title: "\(user) wants to join from \(device)",
-                   message: "Open meMusic to let them in. The request expires in 15 minutes.",
+                   message: "Open Homespun to let them in. The request expires in 15 minutes.",
                    tags: ["wave"])
+    }
+
+    /// Somebody reported a friend: to the owner, who can take people off the server.
+    func reported(_ report: Report) async {
+        await send(to: nil, title: "\(report.about) was reported", message: "Open the app to see why, and what you can do.", tags: ["triangular_flag_on_post"])
     }
 
     /// `POST /v1/me/notify/test`.
     func test(user: String?) async throws {
         guard let url = await topic(for: user) else { throw NotifyError.noTopic }
-        try await post(url, title: "meMusic", message: "Notifications from this server are working. 🎧", tags: ["white_check_mark"])
+        try await post(url, title: "Homespun", message: "Notifications from this server are working. 🎧", tags: ["white_check_mark"])
     }
 
     enum NotifyError: Error { case noTopic, refused(Int) }

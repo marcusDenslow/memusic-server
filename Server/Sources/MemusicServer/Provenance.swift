@@ -22,7 +22,8 @@ actor Provenance {
         entries = store.load() ?? [:]
     }
 
-    /// An album just went into `folder`.
+    /// An album just went into `folder`. Also a song played out of somebody's own folder and set aside for a while, by whose
+    /// it really is: it isn't the listener's for having been played (`Catalog.keeps`).
     func filed(_ folder: URL, by user: String) {
         entries[folder.resolvingSymlinksInPath().path] = Entry(user: user, at: Date().timeIntervalSince1970)
         store.save(entries)

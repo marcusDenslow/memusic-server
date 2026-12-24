@@ -17,6 +17,9 @@ public struct SongName: Codable, Sendable, Hashable {
     /// Its catalogue id, when the one naming it plays it from this server.
     public var track: String?
 
+    /// Seconds two copies may differ in length and still be heard together: more, and one is another edit.
+    public static let near = 1.5
+
     public init(title: String, artist: String? = nil, album: String? = nil, seconds: Double? = nil, track: String? = nil) {
         self.title = title
         self.artist = artist
@@ -37,6 +40,9 @@ public struct FoundSong: Codable, Sendable, Hashable {
     public var albumID: String?
     /// Not there for them yet, and on its way from the phone of whoever sent it. (Servers with "lend".)
     public var coming: Bool?
+    /// Heard together, everyone should have the copy that's played: off the same album, and as long. false: `track` is off
+    /// another one, for when theirs can't be had. nil: not looked at, as outside of that, and by older servers.
+    public var exact: Bool?
 
     public init(_ name: SongName, track: CatalogTrack? = nil, albumID: String? = nil) {
         title = name.title
@@ -390,10 +396,17 @@ public struct Parcel: Codable, Sendable, Hashable, Identifiable {
 public struct LendRequest: Codable, Sendable {
     public var to: [String]
     public var songs: [SongName]
+    /// Only for as long as they hear the same thing: a jam, or listening along. Gone soon after it's over, instead of a
+    /// month after they last played it. (Servers with "reports"; others don't know of it.)
+    public var passing: Bool?
+    /// With `passing`: the same song off another album won't do (`FoundSong.exact`). Older apps don't say, and get by with one.
+    public var exact: Bool?
 
-    public init(to: [String], songs: [SongName]) {
+    public init(to: [String], songs: [SongName], passing: Bool? = nil, exact: Bool? = nil) {
         self.to = to
         self.songs = songs
+        self.passing = passing
+        self.exact = exact
     }
 }
 
@@ -401,8 +414,13 @@ public struct LendRequest: Codable, Sendable {
 /// before it if there's none in the file (`PUT …/{ticket}/cover`). `DELETE …/{ticket}`: it isn't coming. nil: nothing to do.
 public struct LendAnswer: Codable, Sendable, Hashable {
     public var tickets: [String?]
+    /// One a song: whether everyone who waits for it has another copy to play till then. (Servers that know `LendRequest.exact`.)
+    public var spare: [Bool]?
 
-    public init(tickets: [String?]) { self.tickets = tickets }
+    public init(tickets: [String?], spare: [Bool]? = nil) {
+        self.tickets = tickets
+        self.spare = spare
+    }
 }
 
 // MARK: - Mixtapes
@@ -565,14 +583,69 @@ public struct AirJam: Codable, Sendable, Hashable {
     public var with: [String]?
     /// They were on air before it, so whoever isn't asked in can still listen along. Otherwise it's as if they were off.
     public var open: Bool?
+    /// The song that's on, by its id in the queue: what a `JamMove` is about. nil from an app that doesn't know those.
+    public var on: String?
+    /// When the others skip, go back or move a song, it's for everyone (`JamMove`). Otherwise that's on their own phone.
+    public var steer: Bool?
+    /// Those the host has asked in again since, and how often: each time they're told anew. The others aren't told.
+    public var again: [String: Int]?
+    /// What one of the others did to it last.
+    public var did: JamDid?
 
-    public init(id: String, by: String? = nil, added: Int = 0, list: String? = nil, with: [String]? = nil, open: Bool? = nil) {
+    public init(id: String, by: String? = nil, added: Int = 0, list: String? = nil, with: [String]? = nil, open: Bool? = nil,
+                on: String? = nil, steer: Bool? = nil, again: [String: Int]? = nil, did: JamDid? = nil) {
         self.id = id
         self.by = by
         self.added = added
         self.list = list
         self.with = with
         self.open = open
+        self.on = on
+        self.steer = steer
+        self.again = again
+        self.did = did
+    }
+}
+
+/// `POST /v1/social/air/{name}/moves`: what somebody in a jam wants done to it, one thing at a time. The host's phone does
+/// it, if they may (`AirJam.steer`); 403 when not. (Servers with "steer".)
+public struct JamMove: Codable, Sendable, Hashable {
+    /// The song that was on for them (`AirJam.on`). Once it isn't, somebody was faster: skipping or going back does nothing.
+    public var on: String
+    /// On to the next song.
+    public var skip: Bool?
+    /// On to this one, further down the queue.
+    public var to: String?
+    /// true: the song before. false: as the Back button does, which starts this one over when it's been on for a bit.
+    public var back: Bool?
+    /// This one of the queue goes ahead of `before`; without that, to the end of its part.
+    public var song: String?
+    public var before: String?
+
+    public init(on: String, skip: Bool? = nil, to: String? = nil, back: Bool? = nil, song: String? = nil, before: String? = nil) {
+        self.on = on
+        self.skip = skip
+        self.to = to
+        self.back = back
+        self.song = song
+        self.before = before
+    }
+}
+
+/// A `JamMove` that was done, for everyone else in the jam to hear of.
+public struct JamDid: Codable, Sendable, Hashable {
+    /// Counts up, so the same thing twice is two things.
+    public var number: Int
+    public var by: String
+    /// "skip", "back", "to" or "move".
+    public var what: String
+    public var title: String?
+
+    public init(number: Int, by: String, what: String, title: String? = nil) {
+        self.number = number
+        self.by = by
+        self.what = what
+        self.title = title
     }
 }
 
@@ -596,6 +669,28 @@ public struct JamAnswer: Codable, Sendable, Hashable {
     public init(missing: [Missing] = []) { self.missing = missing }
 }
 
+/// One of `all`, from somebody in a jam: everyone in it sees it go by, and it's gone. `POST /v1/social/air/{name}/reactions`
+/// with only `what`, by whoever is in step, the host too. Answers have the last few (`AirNow`, `JamDesk`): what's
+/// numbered higher than the last one seen is new. (Servers with "reactions".)
+public struct JamReaction: Codable, Sendable, Hashable {
+    /// Counts up, so the same one twice is two.
+    public var number: Int?
+    public var by: String?
+    public var what: String
+
+    /// No others: it isn't a way to write something.
+    public static let all = ["❤️", "🔥", "😂", "😭", "💀"]
+    /// How long the server keeps one, in seconds, and how many one person can send in that time.
+    public static let kept: Double = 10
+    public static let most = 12
+
+    public init(number: Int? = nil, by: String? = nil, what: String) {
+        self.number = number
+        self.by = by
+        self.what = what
+    }
+}
+
 /// `GET /v1/social/air?after={version}`, the host's question while a jam is on: what friends want done with the queue, and
 /// who's in. With the last `version`, which says those before it are done, it waits up to 25 seconds for more.
 public struct JamDesk: Codable, Sendable, Hashable {
@@ -605,21 +700,30 @@ public struct JamDesk: Codable, Sendable, Hashable {
         public var by: String
         public var add: [FoundSong]?
         public var takeOut: String?
+        /// Skipping, going back, moving a song.
+        public var move: JamMove?
 
-        public init(number: Int, by: String, add: [FoundSong]? = nil, takeOut: String? = nil) {
+        public init(number: Int, by: String, add: [FoundSong]? = nil, takeOut: String? = nil, move: JamMove? = nil) {
             self.number = number
             self.by = by
             self.add = add
             self.takeOut = takeOut
+            self.move = move
         }
     }
 
     public var version: Int
     public var asks: [Ask]
     public var listeners: [String]
+    /// `AirNow.aside`.
+    public var aside: [String]?
+    /// `AirNow.reactions`.
+    public var reactions: [JamReaction]?
 
-    public init(version: Int, asks: [Ask] = [], listeners: [String] = []) {
+    public init(version: Int, asks: [Ask] = [], listeners: [String] = [], aside: [String]? = nil, reactions: [JamReaction]? = nil) {
         self.version = version
+        self.aside = aside
+        self.reactions = reactions
         self.asks = asks
         self.listeners = listeners
     }
@@ -640,7 +744,8 @@ public struct SocialNews: Codable, Sendable, Hashable {
 
 /// `GET /v1/social/air/{name}?after={version}`: what they're playing now. With the last `version` it waits, up to 25
 /// seconds, until something has changed; 404 once they're off air. Everyone plays their own copy. With `apart=1` it only
-/// looks: whoever asks isn't listening along just now, and doesn't count as such.
+/// looks: whoever asks has gone their own way in the music, and doesn't count as listening. For as long as they go on asking
+/// they're still in a jam, out of step (`aside`). `DELETE` with it says so at once; without it they've left.
 public struct AirNow: Codable, Sendable, Hashable {
     public var version: Int
     public var song: FoundSong?
@@ -649,12 +754,20 @@ public struct AirNow: Codable, Sendable, Hashable {
     public var position: Double
     /// Who's listening along, of the people the asker sees and themselves.
     public var listeners: [String]
+    /// In the jam, and out of step with it: they skipped something, say, and can come back any moment. nil from a server
+    /// before it.
+    public var aside: [String]?
     /// `AirState.queue`, as the asker has them. nil from a server before it.
     public var queue: [AirRow<FoundSong>]?
     public var jam: AirJam?
+    /// In a jam: what was sent in the last few seconds, oldest first.
+    public var reactions: [JamReaction]?
 
-    public init(version: Int, song: FoundSong?, playing: Bool, position: Double, listeners: [String] = [], queue: [AirRow<FoundSong>]? = nil, jam: AirJam? = nil) {
+    public init(version: Int, song: FoundSong?, playing: Bool, position: Double, listeners: [String] = [], aside: [String]? = nil, queue: [AirRow<FoundSong>]? = nil, jam: AirJam? = nil,
+                reactions: [JamReaction]? = nil) {
         self.version = version
+        self.aside = aside
+        self.reactions = reactions
         self.song = song
         self.playing = playing
         self.position = position

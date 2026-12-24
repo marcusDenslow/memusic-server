@@ -27,15 +27,20 @@ enum ServerPlaylists {
         /// The song here that is this one: same title (give or take a remaster or a featured artist), an artist that
         /// agrees, a length within ten seconds. A lossless copy first if there are several.
         func find(_ wanted: ImportTrack) -> CatalogTrack? {
-            guard let candidates = byTitle[key(wanted.title)] else { return nil }
+            let same = all(wanted)
+            return same.first(where: \.format.isLossless) ?? same.first
+        }
+
+        /// Every copy of it here: a song is often on more than one album.
+        func all(_ wanted: ImportTrack) -> [CatalogTrack] {
+            guard let candidates = byTitle[key(wanted.title)] else { return [] }
             let artist = key(String(wanted.artist.split(separator: ",").first ?? ""))
-            let same = candidates.filter { have in
+            return candidates.filter { have in
                 let theirs = key(have.artist ?? "")
                 let sameArtist = theirs.isEmpty || artist.isEmpty || theirs.contains(artist) || artist.contains(theirs)
                 let sameLength = wanted.seconds.map { abs(Double($0) - have.seconds) <= 10 || have.seconds == 0 } ?? true
                 return sameArtist && sameLength
             }
-            return same.first(where: \.format.isLossless) ?? same.first
         }
     }
 

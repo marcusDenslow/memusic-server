@@ -41,6 +41,13 @@ public enum MemusicServer {
                 try? await Task.sleep(for: .seconds(3600))
             }
         }
+        // Songs that were only for a jam: gone soon after it.
+        Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(300))
+                await making.clearPassing()
+            }
+        }
         if let days = await retention.days { log("retention: music is deleted \(days) days after it comes") }
 
         if !FFmpeg.available { log("warning: ffmpeg/ffprobe not found on PATH; downloads can't be checked") }
@@ -82,6 +89,7 @@ public enum MemusicServer {
         let social = social ?? Social(config: config, auth: auth)
         let making = making ?? Making(config: config, social: social, catalog: catalog)
         let together = making.together, air = making.air, taste = making.taste
+        let notifier = Notifier(auth: auth, config: config)
 
         /// Who's asking, for a route behind the token check: `viewer` filters what they see (nil = the server's
         /// command line, which sees everyone's), `user` is who new work is for.
@@ -98,6 +106,27 @@ public enum MemusicServer {
         /// anyone, what they played from search without keeping it (music/stream/<name>), and the folders of those who
         /// share their music with them.
         @Sendable func viewer(_ request: Request) async throws -> Catalog.Viewer { try await social.viewer(for: try await who(request).user) }
+
+        /// Whether the one asking keeps only what they got themselves (`KeepRule`), and the server's owner hasn't said
+        /// everyone may keep everything.
+        @Sendable func keepsOwn(_ request: Request) async -> Bool {
+            guard request.headers.contains(where: { $0.name.canonicalName == KeepRule.header.lowercased() && $0.value == KeepRule.own }) else { return false }
+            return !social.keeping.everyone
+        }
+
+        /// The same, for what comes out of the owner's folder: the owner has that already.
+        @Sendable func notTheOwners(_ request: Request, _ user: String) async -> Bool {
+            guard await keepsOwn(request) else { return false }
+            return !(await auth.isOwner(user))
+        }
+
+        /// Search results as this person may have them: the owner's own music is there to play, unless everyone may keep it.
+        @Sendable func marked(_ results: SearchResults, for user: String) async -> SearchResults {
+            let owners = await auth.isOwner(user), theirs = owners || social.keeping.everyone
+            var results = results
+            for i in results.candidates.indices where searches.owned.contains(results.candidates[i].source) { results.candidates[i].keep = theirs }
+            return results
+        }
 
         /// The server's own command line (the admin token) and the owner's phones; anyone else is turned away.
         @Sendable func ownerOnly(_ request: Request, _ message: String) async throws {
@@ -124,7 +153,7 @@ public enum MemusicServer {
             info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
-            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names"] + (await joins.mode == .off ? [] : ["join"])
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -241,6 +270,15 @@ public enum MemusicServer {
             try await ownerOnly(request, "Only the server's owner can remove people.")
             return try await auth.removeUser(try name(context)) ? .noContent : .notFound
         }
+        owner.get("reports") { request, _ -> [Report] in
+            try await ownerOnly(request, "Only the server's owner can see what's been reported.")
+            return await making.reports.all
+        }
+        owner.delete("reports/:id") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can see what's been reported.")
+            try await making.reports.done(try context.parameters.require("id"))
+            return .noContent
+        }
         owner.delete("devices/:id") { request, context -> HTTPResponse.Status in
             try await ownerOnly(request, "Only the server's owner can unpair phones.")
             return await auth.unpair(id: try context.parameters.require("id")) ? .noContent : .notFound
@@ -273,6 +311,15 @@ public enum MemusicServer {
             if let days = body.days, !Retention.allowed.contains(days) { throw HTTPError(.badRequest, message: "Pick 7 to 3650 days.") }
             return await retention.set(body.days)
         }
+        // May everyone copy everything on the server to their phones, or only what they got themselves (`KeepRule`)?
+        owner.get("downloads") { request, _ -> DownloadSetting in
+            try await ownerOnly(request, "Only the server's owner can see who may download what.")
+            return social.keeping.setting
+        }
+        owner.put("downloads") { request, context -> DownloadSetting in
+            try await ownerOnly(request, "Only the server's owner can change who may download what.")
+            return social.keeping.set(try await request.decode(as: DownloadSetting.self, context: context))
+        }
         owner.get("join") { request, _ -> JoinSetting in
             try await ownerOnly(request, "Only the server's owner can see how people join.")
             return await joins.setting()
@@ -298,22 +345,29 @@ public enum MemusicServer {
             let user = try await who(request).user
             await auth.count(user, .search)
             // A person waiting: their place in the sources' queues comes from their priority.
-            return await Requester.$current.withValue(await auth.requester(user, background: false)) {
+            let started = await Requester.$current.withValue(await auth.requester(user, background: false)) {
                 await searches.start(query)
             }
+            return await marked(started, for: user)
         }
-        api.get("searches/:id") { _, context -> SearchResults in
+        api.get("searches/:id") { request, context -> SearchResults in
             guard let results = await searches.results(try context.parameters.require("id")) else {
                 throw HTTPError(.notFound, message: "That search has expired. Search again.")
             }
-            return results
+            return await marked(results, for: try await who(request).user)
         }
         api.post("jobs") { request, context -> Job in
             let body = try await request.decode(as: JobRequest.self, context: context)
-            guard let found = await searches.pick(body.candidate) else {
+            let user = try await who(request).user
+            // To play it, it may come from anywhere.
+            let own = body.stream == true ? false : await notTheOwners(request, user)
+            guard let found = await searches.pick(body.candidate, own: own) else {
+                if own, await searches.pick(body.candidate) != nil {
+                    throw HTTPError(.forbidden, message: "That's in the server owner's own music: you can play it, not download it.")
+                }
                 throw HTTPError(.notFound, message: "That result has expired. Search again.")
             }
-            let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: try await who(request).user,
+            let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: user,
                                          stream: body.stream == true, keep: body.keep ?? true)
             if job.stream != true { await social.carry(to: job, from: await pipeline.jobs(for: job.user)) }
             return job
@@ -323,7 +377,8 @@ public enum MemusicServer {
         api.post("upgrades") { request, context -> [UpgradeStatus] in
             let body = try await request.decode(as: UpgradeRequest.self, context: context)
             guard !body.albums.isEmpty else { throw HTTPError(.badRequest, message: "Pick at least one album.") }
-            return await upgrader.add(body, user: try await who(request).user)
+            let user = try await who(request).user
+            return await upgrader.add(body, user: user, own: await notTheOwners(request, user))
         }
         api.get("upgrades") { request, _ -> [UpgradeStatus] in await upgrader.list(for: try await who(request).viewer) }
         // ?key=: the phone's album id, which has slashes in it.
@@ -343,7 +398,8 @@ public enum MemusicServer {
         api.post("imports") { request, context -> ImportStatus in
             let body = try await request.decode(as: ImportRequest.self, context: context)
             guard !body.tracks.isEmpty else { throw HTTPError(.badRequest, message: "That playlist is empty.") }
-            return await importer.add(body, user: try await who(request).user)
+            let user = try await who(request).user
+            return await importer.add(body, user: user, own: await notTheOwners(request, user))
         }
         api.get("imports") { request, _ -> [ImportStatus] in await importer.list(for: try await who(request).viewer) }
         api.post("imports/:id/retry") { request, context -> ImportStatus in
@@ -372,6 +428,26 @@ public enum MemusicServer {
         }
         api.delete("jobs/:id") { request, context -> HTTPResponse.Status in
             await pipeline.cancel(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
+        }
+        // Leaving for good, from one's own phone (Settings → Servers → Leave and delete me). Off the server like someone its
+        // owner takes off, and everything kept about them goes too: what they shared, their backups, playlists and requests.
+        // The music they got stays, as it's on somebody else's server and others may be playing it. The app says so.
+        api.delete("me") { request, _ -> HTTPResponse.Status in
+            let caller = try await who(request)
+            guard caller.viewer != nil, !(await auth.isOwner(caller.user)) else {
+                throw HTTPError(.badRequest, message: "This server is yours, so there's nobody to leave it to. Unpair this iPhone instead.")
+            }
+            let name = caller.user
+            guard try await auth.leave(name) else { return .notFound }
+            for one in await importer.list(for: name) {
+                _ = await importer.remove(one.id, for: name)
+                _ = await pipeline.removeImport(one.id, for: name)
+            }
+            for one in await upgrader.list(for: name) { _ = await upgrader.remove(one.key, for: name) }
+            for job in await pipeline.jobs(for: name) { _ = await pipeline.cancel(job.id, for: name) }
+            await backups.forget(name)
+            log("\(name) left, and what was kept about them is deleted")
+            return .noContent
         }
         api.get("inbox") { request, _ -> [InboxItem] in await pipeline.inbox(for: try await who(request).viewer) }
         api.post("inbox/:id/delivered") { request, context -> HTTPResponse.Status in
@@ -406,6 +482,11 @@ public enum MemusicServer {
             return detail
         }
         // Your playlists as the server has their songs: each imported playlist, matched against what's here.
+        // Songs by name, for a phone whose playlist has one the server has since moved or got again. In the order asked.
+        api.post("catalog/find") { request, context -> [FoundSong] in
+            let names = try await request.decode(as: [SongName].self, context: context)
+            return await catalog.found(Array(names.prefix(200)), for: try await viewer(request))
+        }
         api.get("catalog/playlists") { request, _ -> [CatalogAlbum] in
             let user = try await who(request).user
             return await catalog.playlists(await importer.playlists(for: user), user: user, for: try await viewer(request)).map(\.album)
@@ -515,6 +596,10 @@ public enum MemusicServer {
         // off the server while theirs is still arriving is nobody by then.
         @Sendable func friends(of user: String) async -> SocialOverview {
             var all = await social.overview(for: user, catalog: catalog, pipeline: pipeline)
+            if await auth.isOwner(user) {
+                let waiting = await making.reports.all.count
+                if waiting > 0 { all.reports = waiting }
+            }
             for i in all.people.indices {
                 let standing = await air.standing(all.people[i].name, for: user)
                 if standing.on { (all.people[i].air, all.people[i].jam) = (true, standing.jam) }
@@ -527,6 +612,15 @@ public enum MemusicServer {
             let told = try await request.decode(as: ToldSettings.self, context: context)
             await social.set(told.settings, unsaid: told.unsaid, for: user)
             return await friends(of: user)
+        }
+        // The same answer whether there's anyone by that name or not.
+        api.post("social/reports") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user, owner = await auth.owner
+            if let report = try await making.reports.take(try await request.decode(as: ReportRequest.self, context: context), from: user, owner: owner) {
+                await notifier.reported(report)
+                await air.ring([owner])
+            }
+            return .noContent
         }
         api.put("social/picture") { request, context -> SocialOverview in
             let user = try await who(request).user
@@ -563,7 +657,7 @@ public enum MemusicServer {
             return .noContent
         }
         api.put("social/requests/:id/vote") { request, context -> HTTPResponse.Status in
-            try await social.vote(try context.parameters.require("id"), true, by: try await who(request).user, pipeline: pipeline)
+            try await social.vote(try context.parameters.require("id"), true, by: try await who(request).user, own: await keepsOwn(request), pipeline: pipeline)
             return .noContent
         }
         api.delete("social/requests/:id/vote") { request, context -> HTTPResponse.Status in
@@ -704,13 +798,23 @@ public enum MemusicServer {
             try await air.takeOut(try context.parameters.require("id"), of: try Self.name(context), by: try await who(request).user)
             return .noContent
         }
+        api.post("social/air/:name/moves") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await air.move(try await request.decode(as: JamMove.self, context: context), of: try Self.name(context), by: user)
+            return .noContent
+        }
+        api.post("social/air/:name/reactions") { request, context -> HTTPResponse.Status in
+            let user = try await who(request).user
+            try await air.react(try await request.decode(as: JamReaction.self, context: context).what, to: try Self.name(context), by: user)
+            return .noContent
+        }
         api.get("social/news") { request, _ -> SocialNews in
             let user = try await who(request).user
             let version = await air.news(for: user, after: request.uri.queryParameters["after"].flatMap { Int($0) })
             return SocialNews(version: version, waiting: await together.waiting(for: user))
         }
         api.delete("social/air/:name") { request, context -> HTTPResponse.Status in
-            await air.leave(try Self.name(context), try await who(request).user)
+            await air.leave(try Self.name(context), try await who(request).user, apart: request.uri.queryParameters["apart"] == "1")
             return .noContent
         }
         api.put("social/taste") { request, context -> HTTPResponse.Status in
@@ -896,6 +1000,7 @@ extension NotifySettings: @retroactive ResponseEncodable {}
 extension JoinReply: @retroactive ResponseEncodable {}
 extension ServerUser: @retroactive ResponseEncodable {}
 extension JoinSetting: @retroactive ResponseEncodable {}
+extension DownloadSetting: @retroactive ResponseEncodable {}
 extension RetentionSetting: @retroactive ResponseEncodable {}
 extension JoinPending: @retroactive ResponseEncodable {}
 

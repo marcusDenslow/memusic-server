@@ -27,6 +27,8 @@ import Foundation
 ///     MEMUSIC_JOIN          may a phone on the server's own Wi-Fi make itself a user (Joins)? off (default), ask (the
 ///                           owner lets each one in), open (in at once; only with MEMUSIC_PUBLIC=1, else it's ask)
 ///     MEMUSIC_JOIN_PRIORITY the priority people who joined get: -1 (the owner has 10, invited people 0)
+///     MEMUSIC_DOWNLOADS     everyone = whoever is on the server may copy all of it to their phone; own (default) = only what
+///                           they got themselves, in apps that keep to that. The owner's phone can change it
 ///     MEMUSIC_PUBLIC        how the internet reaches it, setup.sh's answer: 1 = it doesn't (only the Wi-Fi and
 ///                           Tailscale), 2 Cloudflare Tunnel, 3 Caddy, 4 Tailscale Funnel, 5 another reverse proxy
 public struct ServerConfig: Sendable {
@@ -61,6 +63,8 @@ public struct ServerConfig: Sendable {
     /// MEMUSIC_PUBLIC: "1" when nothing from the internet reaches the server; nil on a plain install that never ran
     /// setup.sh.
     public var exposure: String?
+    /// MEMUSIC_DOWNLOADS=everyone (`Keeping`).
+    public var everyoneDownloads = false
 
     public enum JoinMode: String, Sendable { case off, ask, open }
 
@@ -110,7 +114,8 @@ public struct ServerConfig: Sendable {
             acoustIDURL: env["MEMUSIC_ACOUSTID_URL"].flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil },
             join: env["MEMUSIC_JOIN"].flatMap { JoinMode(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) } ?? .off,
             joinPriority: env["MEMUSIC_JOIN_PRIORITY"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? -1,
-            exposure: env["MEMUSIC_PUBLIC"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty
+            exposure: env["MEMUSIC_PUBLIC"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
+            everyoneDownloads: env["MEMUSIC_DOWNLOADS"]?.trimmingCharacters(in: .whitespaces).lowercased() == "everyone"
         )
     }
 

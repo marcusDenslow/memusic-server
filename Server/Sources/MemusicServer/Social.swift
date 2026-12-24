@@ -51,6 +51,14 @@ actor Social {
     struct Votes: Codable {
         var user: String
         var by: [String] = []
+        /// Those of them who want one of their own rather than this one's copy (`KeepRule`).
+        var own: [String]?
+    }
+
+    /// Someone who gets a request that's ready, and whether as one of their own.
+    struct Taker: Sendable, Equatable {
+        var user: String
+        var own = false
     }
 
     /// Who has played something on an album, and when last; its folder, to tell when it's gone, and since when it is.
@@ -78,6 +86,8 @@ actor Social {
     static let nameLimit = 40
 
     private let auth: Auth
+    /// Whether everyone may keep everything: part of what somebody sees (`viewer`).
+    nonisolated let keeping: Keeping
     private let now: @Sendable () -> Double
     private let store: JSONFile<Saved>
     private let pictures: URL
@@ -87,6 +97,7 @@ actor Social {
     init(config: ServerConfig, auth: Auth, now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }) {
         self.auth = auth
         self.now = now
+        keeping = Keeping(config: config)
         store = JSONFile(url: config.data.appending(path: "social.json"))
         pictures = config.data.appending(path: "pictures")
         saved = store.load() ?? Saved()
@@ -137,7 +148,8 @@ actor Social {
         func folder(_ name: String) -> String { fileSafe(name).lowercased() }
         let closed = Set(names.filter { $0 != owner && !sharing.contains($0) }.map(folder))
         return Catalog.Viewer(own: user == owner ? nil : user, streams: user, owner: owner,
-                              friends: sharing.filter { $0 != user && $0 != owner && !closed.contains(folder($0)) }.sorted(), named: sharing, lent: user)
+                              friends: sharing.filter { $0 != user && $0 != owner && !closed.contains(folder($0)) }.sorted(), named: sharing, lent: user,
+                              keepsAll: keeping.everyone)
     }
 
     // MARK: Settings
@@ -319,8 +331,9 @@ actor Social {
         guard let album else { throw Refusal(.gone, "That album is no longer on the server.") }
         guard album.playlist != true else { throw Refusal(.bad, "That's a playlist. Pick an album.") }
         guard album.loose != true else { throw Refusal(.bad, "That's a folder of songs. Pick an album.") }
+        let note = try Self.said(note, PickRequest.noteLimit)
         saved.people[user]?.pick = Pick(album: album.id, title: album.title, artist: album.artist, year: album.year,
-                                        note: Self.line(note, PickRequest.noteLimit), at: now())
+                                        note: note, at: now())
         store.save(saved)
     }
 
@@ -341,14 +354,15 @@ actor Social {
     }
 
     /// `PUT` (`on`) and `DELETE /v1/social/requests/{id}/vote`. One that isn't theirs to see is answered like one that
-    /// doesn't exist.
-    func vote(_ id: String, _ on: Bool, by user: String, pipeline: Pipeline) async throws {
+    /// doesn't exist. `own`: they want one of their own, not the copy this one got.
+    func vote(_ id: String, _ on: Bool, by user: String, own: Bool = false, pipeline: Pipeline) async throws {
         let names = await auth.names, job = await pipeline.job(id, for: nil)
         try mustBeIn(user, names)
         if job?.user == user { throw Refusal(.bad, "That's your own request.") }
         // Taken back whatever has become of the request since.
         if !on, saved.votes[id]?.by.contains(user) == true {
             saved.votes[id]?.by.removeAll { $0 == user }
+            saved.votes[id]?.own?.removeAll { $0 == user }
             if saved.votes[id]?.by.isEmpty == true { saved.votes[id] = nil }
             store.save(saved)
             await pipeline.unshare(id, from: user)
@@ -357,18 +371,21 @@ actor Social {
             throw Refusal(.gone, "That request is gone.")
         }
         if on, saved.votes[id]?.by.contains(user) != true {
-            saved.votes[id, default: Votes(user: asked)].by.append(user)
+            var votes = saved.votes[id] ?? Votes(user: asked)
+            votes.by.append(user)
+            if own { votes.own = (votes.own ?? []) + [user] }
+            saved.votes[id] = votes
             store.save(saved)
             // Here already, and only waiting for a phone: theirs too, now.
-            if job.state == .ready { await pipeline.share(id, with: user) }
+            if job.state == .ready { await pipeline.share(id, with: Taker(user: user, own: own)) }
         }
     }
 
     /// Who gets a request that has just come (`Pipeline.whenReady`): everyone whose +1 still counts, now. Not someone who
     /// has left, hides the one who asked or is hidden by them.
-    func getting(_ job: Job) async -> [String] {
-        let names = await auth.names
-        return shared(job) ? wanting(job, names) : []
+    func getting(_ job: Job) async -> [Taker] {
+        let names = await auth.names, own = saved.votes[job.id]?.own ?? []
+        return shared(job) ? wanting(job, names).map { Taker(user: $0, own: own.contains($0)) } : []
     }
 
     /// Asked for again after it couldn't be found: whoever wanted it still does.
@@ -378,7 +395,8 @@ actor Social {
         for old in jobs where old.user == user && old.id != job.id && (old.state == .failed || old.state == .rejected) && key(old) == key(job) {
             guard let votes = saved.votes.removeValue(forKey: old.id) else { continue }
             let had = saved.votes[job.id]?.by ?? []
-            saved.votes[job.id] = Votes(user: user, by: had + votes.by.filter { !had.contains($0) })
+            let own = (saved.votes[job.id]?.own ?? []) + (votes.own ?? [])
+            saved.votes[job.id] = Votes(user: user, by: had + votes.by.filter { !had.contains($0) }, own: own.isEmpty ? nil : own)
         }
         store.save(saved)
     }
@@ -473,6 +491,13 @@ actor Social {
     static func line(_ text: String?, _ limit: Int = 200) -> String? {
         let words = (text ?? "").split { c in c.isWhitespace || c.unicodeScalars.allSatisfy { $0.properties.generalCategory == .control } }
         return bounded(words.joined(separator: " "), limit).trimmingCharacters(in: .whitespaces).nilIfEmpty
+    }
+
+    /// The same, of what somebody wrote for the others to read: some words aren't passed on.
+    static func said(_ text: String?, _ limit: Int = 200) throws -> String? {
+        let line = line(text, limit)
+        if let line, Words.areFoul(line) { throw Refusal(.bad, "Some of those words can't be sent here. Change them and try again.") }
+        return line
     }
 
     /// Its first `limit` characters. One character can be any number of accents on a letter, so those are counted too.

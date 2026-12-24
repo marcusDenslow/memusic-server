@@ -27,6 +27,13 @@ public struct CatalogAlbum: Codable, Sendable, Hashable, Identifiable {
 	/// Who got it onto the server, when they share that with the one asking (`SocialSettings.music`). nil otherwise, for
 	/// the server's own music folders, from servers without "social", and from Jellyfin and Subsonic.
 	public var brought: AlbumCredit?
+	/// A friend's, here to be played for a while and not theirs to keep: sent to them, or on in a jam (`LendRequest`).
+	/// nil for everything else, and from servers without "reports".
+	public var lent: Bool?
+	/// Whether the one asking may copy it to their phone when only their own music is theirs to keep (`KeepRule`): they got
+	/// it, or they run the server, or its owner lets everyone. false: it's here to be played. nil from servers without
+	/// "keeps", and from Jellyfin and Subsonic, which decide that themselves.
+	public var keep: Bool?
 
 	public init(id: String, title: String, artist: String? = nil, year: String? = nil, songs: Int, seconds: Double, bytes: Int64, format: String? = nil, hasCover: Bool) {
 		self.id = id
@@ -56,6 +63,10 @@ public struct CatalogTrack: Codable, Sendable, Hashable, Identifiable {
 	/// The server's own loudness measurement or the file's ReplayGain tags, when it says (Jellyfin, OpenSubsonic).
 	/// Tags read from the file once it's on the phone take precedence.
 	public var loudness: Loudness?
+	/// As with an album's.
+	public var lent: Bool?
+	/// As with an album's. A playlist can have both kinds in it.
+	public var keep: Bool?
 
 	public init(id: String, title: String, artist: String? = nil, number: Int? = nil, seconds: Double, bytes: Int64, format: AudioFormat, file: String,
 				loudness: Loudness? = nil) {

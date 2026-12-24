@@ -12,9 +12,10 @@ import Testing
     actor OneFile: Source {
         nonisolated let id = "one"
         nonisolated let name = "One"
-        nonisolated let archivesDeliveries = true
+        /// false: a library that's already on the server.
+        nonisolated let archivesDeliveries: Bool
         let file: URL
-        init(_ file: URL) { self.file = file }
+        init(_ file: URL, owned: Bool) { self.file = file; archivesDeliveries = !owned }
         func status() async -> SourceStatus { SourceStatus(id: id, name: name, ready: true) }
         nonisolated func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error> { AsyncThrowingStream { $0.finish() } }
         func alternatives(to offer: Offer) async -> [Offer] { [] }
@@ -54,7 +55,7 @@ import Testing
         return URL(string: "http://127.0.0.1:\(bound)/v2/lookup")!
     }
 
-    func run(hearing title: String, by artist: String) async throws -> Job {
+    func run(hearing title: String, by artist: String, owned: Bool = false) async throws -> Job {
         let root = FileManager.default.temporaryDirectory.appending(path: "songcheck-\(UUID().uuidString)")
         let bin = root.appending(path: "bin"), peer = root.appending(path: "peer")
         for dir in [bin, peer] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
@@ -71,7 +72,7 @@ import Testing
         #expect(SongCheck.unavailable(config) == nil)
         try config.prepare()
         let auth = try Auth(config: config)
-        let pipeline = Pipeline(config: config, auth: auth, sources: [OneFile(file)])
+        let pipeline = Pipeline(config: config, auth: auth, sources: [OneFile(file, owned: owned)])
         await pipeline.start()
         let candidate = Candidate(id: "c1", source: "one", kind: .song, title: "Paranoid Android", artist: "Radiohead", files: 1,
                                   bytes: 700_000, seconds: 4, format: "WAV", bitDepth: 16, sampleRate: 44100, bitrate: nil, tier: 0,
@@ -94,6 +95,14 @@ import Testing
         #expect(job.state == .rejected)
         #expect(job.reason?.contains("Wonderwall by Oasis") == true)
         #expect((job.rejectedChecks ?? job.checks)?.first?.heard?.state == Job.Heard.different)
+    }
+
+    /// The owner's own file is what they put there, whatever AcoustID makes of it.
+    @Test func theOwnersOwnIsOnlyNoted() async throws {
+        guard FFmpeg.available else { return }
+        let job = try await run(hearing: "Wonderwall", by: "Oasis", owned: true)
+        #expect(job.state == .ready)
+        #expect(job.checks?.first?.heard?.state == Job.Heard.different)
     }
 
     @Test func theSongItSaysPasses() async throws {

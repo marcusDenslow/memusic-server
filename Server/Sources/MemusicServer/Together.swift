@@ -305,6 +305,7 @@ struct Making: Sendable {
     let air: Air
     let taste: Taste
     let lending: Lending
+    let reports: Reports
     private let social: Social
 
     /// `settling`: so long after the start, phones that were on air haven't all said so again.
@@ -313,6 +314,7 @@ struct Making: Sendable {
         together = Together(config: config, social: social, catalog: catalog, lending: lending, now: now)
         air = Air(social: social, catalog: catalog, lending: lending, settling: settling, now: now)
         taste = Taste(config: config, social: social, catalog: catalog, now: now)
+        reports = Reports(config: config, social: social, now: now)
         self.social = social
     }
 
@@ -339,6 +341,7 @@ struct Making: Sendable {
             let shares = told ?? SocialSettings()
             if !shares.on || !shares.taste { await taste.forget(user) }
             if !shares.on || shares.paused { await air.off(user) }
+            if told == nil { await reports.forget(user) }
             if !shares.on {
                 await together.left(user, server: told == nil)
                 await lending.forget(user)
@@ -351,6 +354,11 @@ struct Making: Sendable {
         for name in await together.tidy(await social.everyone()) { await lending.forget(name) }
         for (name, songs) in await together.waitingSongs() { await lending.keep(songs, for: name) }
         await lending.tidy()
+    }
+
+    /// Every few minutes: songs that were only for a jam, or for listening along, once that's over.
+    func clearPassing() async {
+        for name in await social.everyone() where !(await air.isHearing(name)) { await lending.clearPassing(for: name) }
     }
 
     /// `POST /v1/social/lend`. To whoever takes songs, is in a playlist with them, or hears the same thing right now.
@@ -366,10 +374,12 @@ struct Making: Sendable {
         guard !to.isEmpty else { throw Refusal(.gone, "They aren't taking songs.") }
         // One without a name keeps its place.
         let songs = body.songs.prefix(Lending.limits.songs).map { Together.clean($0) }, named = songs.compactMap { $0 }
-        var tickets = await lending.lend(named, to: to, from: user)[...]
+        let passing = body.passing == true
+        var lent = await lending.lend(named, to: to, from: user, passing: passing, exact: passing && body.exact == true)[...]
         // Some may have been there all along, only out of sight.
         await air.heard(more: to)
-        return LendAnswer(tickets: songs.map { $0 == nil ? nil : tickets.popFirst() ?? nil })
+        let all = songs.map { $0 == nil ? nil : lent.popFirst() }
+        return LendAnswer(tickets: all.map { $0?.ticket }, spare: all.map { $0?.spare ?? false })
     }
 
     /// A file came: whoever it's for can play it.
@@ -422,7 +432,7 @@ extension Together {
     /// `POST /v1/social/playlists`.
     func make(_ body: SharedPlaylistRequest, by user: String) async throws -> SharedPlaylist {
         let circle = try await entered(user)
-        guard let name = Social.line(body.name, SharedPlaylist.nameLimit) else { throw Refusal(.bad, "Give it a name.") }
+        guard let name = try Social.said(body.name, SharedPlaylist.nameLimit) else { throw Refusal(.bad, "Give it a name.") }
         guard lists.count(where: { $0.maker == user }) < Self.limits.lists else { throw Refusal(.tooMany, "That's a lot of playlists. Delete one first.") }
         var list = List(id: "s" + randomToken(10), name: name, members: [user], updated: now())
         for name in body.members where circle.others.contains(name) && !list.members.contains(name) { list.members.append(name) }
@@ -457,7 +467,7 @@ extension Together {
                 let song = list.songs.remove(at: from)
                 list.songs.insert(song, at: change.before.flatMap { before in list.songs.firstIndex { $0.id == before } } ?? list.songs.count)
             case "rename":
-                if let name = Social.line(change.name, SharedPlaylist.nameLimit) { list.name = name }
+                if let name = try Social.said(change.name, SharedPlaylist.nameLimit) { list.name = name }
             case "invite":
                 guard let name = change.name, circle.others.contains(name), !list.members.contains(name) else { continue }
                 // It's the maker's playlist: nobody they've hidden, or who hid them. Not saying that's why.
@@ -563,7 +573,7 @@ extension Together {
         guard notes.count(where: { $0.from == user && $0.to == body.to }) < Self.limits.gifts else {
             throw Refusal(.tooMany, "\(body.to == user ? "You have" : "\(body.to) has") plenty waiting already.")
         }
-        let note = Social.line(body.note, GiftRequest.noteLimit)
+        let note = try Social.said(body.note, GiftRequest.noteLimit)
         guard !notes.contains(where: { $0.from == user && $0.to == body.to && $0.song == song && $0.note == note && $0.opens == opens && t - $0.sent < Self.again }) else {
             files.notes.save(notes)
             return nil
@@ -602,17 +612,19 @@ extension Together {
         let songs = body.songs.prefix(Lending.limits.songs).map(Self.clean), named = songs.compactMap { $0 }
         guard !named.isEmpty else { throw Refusal(.bad, "There's nothing on it.") }
         guard room(parcels.filter { $0.isBy(user) && $0.to == body.to }.map(\.opened), Self.limits.parcels) else { throw Refusal(.tooMany, "\(body.to) has plenty from you already.") }
-        let note = Social.line(body.note, GiftRequest.noteLimit), t = now()
+        let note = try Social.said(body.note, GiftRequest.noteLimit), t = now()
+        // An album is called what it's called; a playlist, what they call it.
+        let title = body.album ? Social.line(body.title, 100) : try Social.said(body.title, 100)
         let had = parcels.first { $0.from == user && $0.to == body.to && $0.songs == named && $0.note == note && $0.opened == nil && t - $0.sent < Self.again }
         let id = had?.id ?? "b" + randomToken(10)
         // Written down before the wait, so the same one again finds it.
         if had == nil {
-            parcels.append(Package(id: id, from: user, to: body.to, title: Social.line(body.title, 100) ?? "Songs", artist: Social.line(body.artist, 100), album: body.album,
+            parcels.append(Package(id: id, from: user, to: body.to, title: title ?? "Songs", artist: Social.line(body.artist, 100), album: body.album,
                                    note: note, songs: named, sent: t))
         } else {
             packed.save(parcels)
         }
-        var tickets = await lending.lend(named, to: [body.to], from: user, parcel: id)[...]
+        var tickets = await lending.lend(named, to: [body.to], from: user, parcel: id).map(\.ticket)[...]
         return ParcelSent(id: id, tickets: songs.map { $0 == nil ? nil : tickets.popFirst() ?? nil })
     }
 
@@ -670,9 +682,9 @@ extension Together {
         guard !body.a.isEmpty || !body.b.isEmpty else { throw Refusal(.bad, "There's nothing on it yet.") }
         guard room(tapes.filter { $0.isBy(user) && $0.to == body.to }.map(\.opened), Self.limits.tapes) else { throw Refusal(.tooMany, "\(body.to) has plenty of your tapes.") }
         func side(_ songs: [MixtapeRequest.Song]) throws -> [Tape.Song] {
-            try songs.prefix(60).map { .init(song: try Self.named($0.song), note: Social.line($0.note, Mixtape.noteLimit)) }
+            try songs.prefix(60).map { .init(song: try Self.named($0.song), note: try Social.said($0.note, Mixtape.noteLimit)) }
         }
-        let tape = Tape(id: "t" + randomToken(10), from: user, to: body.to, title: Social.line(body.title, Mixtape.titleLimit) ?? "Mixtape", ink: abs(body.ink % 100),
+        let tape = Tape(id: "t" + randomToken(10), from: user, to: body.to, title: try Social.said(body.title, Mixtape.titleLimit) ?? "Mixtape", ink: abs(body.ink % 100),
                         minutes: body.minutes == 90 ? 90 : 60, a: try side(body.a), b: try side(body.b), sent: now())
         tapes.append(tape)
         return try await mixtape(tape.id, for: user)

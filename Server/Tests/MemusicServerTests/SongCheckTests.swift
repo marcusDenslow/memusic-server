@@ -66,6 +66,9 @@ struct SongCheckTests {
         #expect(SongCheck.sameArtist("The Beatles", "Beatles"))
         #expect(SongCheck.sameArtist("Björk", "Bjork"))
         #expect(SongCheck.sameArtist("Simon & Garfunkel", "Simon and Garfunkel"))
+        #expect(SongCheck.sameArtist("Clara Schumann", "Clara Wieck-Schumann"))
+        #expect(SongCheck.sameArtist("Clara Josephine Wieck Schumann", "Clara Schumann"))
+        #expect(!SongCheck.sameArtist("Clara Schumann", "Robert Schumann"))
         #expect(!SongCheck.sameArtist("Oasis", "Radiohead"))
     }
 

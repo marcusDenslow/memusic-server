@@ -72,6 +72,8 @@ public struct SocialOverview: Codable, Sendable, Equatable {
     /// What to show for the names of people the owner calls something else, the asker's own among them. Everything else
     /// here goes by their names.
     public var called: [String: String]?
+    /// How many reports are waiting, for the owner alone. nil: none.
+    public var reports: Int?
 
     public init(me: String, settings: SocialSettings, people: [SocialPerson] = [], picks: [StaffPick] = [],
                 requests: [SharedRequest] = [], picture: String? = nil) {

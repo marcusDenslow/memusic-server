@@ -1019,18 +1019,18 @@ import Testing
                 #expect(try await phone.status(.put, "social/requests/jlost000000/vote") == .noContent)
             }
             let coming = try #require(await w.pipeline.job("jcoming0000", for: nil))
-            #expect(await w.social.getting(coming).sorted() == ["Kim", "owner"])
+            #expect(await w.social.getting(coming).map(\.user).sorted() == ["Kim", "owner"])
             try await ola.share(requests: true, hidden: ["Kim"])
-            #expect(await w.social.getting(coming) == ["owner"])
+            #expect(await w.social.getting(coming) == [Social.Taker(user: "owner")])
             try await ola.share(requests: true)
             _ = try await kim.send(.put, "social/settings", SocialSettings())
-            #expect(await w.social.getting(coming) == ["owner"])
+            #expect(await w.social.getting(coming) == [Social.Taker(user: "owner")])
 
             // The same album asked for again: whoever wanted it still does.
             let lost = try #require(await w.pipeline.job("jlost000000", for: nil))
             let again = await w.pipeline.add(try Offer(candidate: lost.candidate, payload: "again"), alternates: [], playlist: nil, user: "Ola")
             await w.social.carry(to: again, from: await w.pipeline.jobs(for: "Ola"))
-            #expect(await w.social.getting(again) == ["owner"])
+            #expect(await w.social.getting(again) == [Social.Taker(user: "owner")])
             #expect(await w.social.getting(lost).isEmpty)
         }
     }

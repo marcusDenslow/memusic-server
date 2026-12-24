@@ -214,6 +214,7 @@ tz="$(get TZ)"; [ -n "$tz" ] || tz="$({ cat /etc/timezone 2>/dev/null || readlin
 review="$(get MEMUSIC_REVIEW_CODE)"
 site="$(get MEMUSIC_SITE_URL)"
 source_url="$(get MEMUSIC_SOURCE_URL)"
+downloads="$(get MEMUSIC_DOWNLOADS)"
 extra_plugins="$(get MEMUSIC_PLUGINS)"
 plugin_dirs_setting="$(get PLUGIN_DIRS)"
 
@@ -239,6 +240,7 @@ MEMUSIC_ACOUSTID_KEY='$acoustid'
 MEMUSIC_ACOUSTID_APP='$acoustid_app'
 MEMUSIC_SITE_URL='$site'
 MEMUSIC_SOURCE_URL='$source_url'
+MEMUSIC_DOWNLOADS='${downloads:-own}'
 TZ='${tz:-UTC}'
 ENV
 cat "$plugin_env" >> .env

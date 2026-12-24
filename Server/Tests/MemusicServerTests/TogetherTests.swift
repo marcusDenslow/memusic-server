@@ -653,6 +653,242 @@ import Testing
         }
     }
 
+    @Test func aJamCanBeSteeredByOthersOnceTheHostSaysSo() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { try await phone.share() }
+            #expect(try await ola.get(ServerInfo.self, "info").features?.contains("steer") == true)
+            func jam(by: String? = nil, steer: Bool? = nil, on: String? = "x", did: JamDid? = nil) -> AirState {
+                AirState(song: Self.song("One"), playing: true, position: 0, queue: [AirRow(id: "a", song: Self.song("Two"))],
+                         jam: AirJam(id: "j1", by: by, with: ["owner"], on: on, steer: steer, did: did))
+            }
+            func asks() async throws -> [JamMove?] { try await ola.get(JamDesk.self, "social/air").asks.map(\.move) }
+            let skip = JamMove(on: "x", skip: true), back = JamMove(on: "x", back: false), move = JamMove(on: "x", song: "a", before: "b")
+            // An app that knows nothing of it isn't asked.
+            _ = try await ola.send(.put, "social/air", jam(steer: true, on: nil))
+            #expect(try await owner.status(.post, "social/air/Ola/moves", skip) == .badRequest)
+            // Not allowed, also not for a song of their own.
+            _ = try await ola.send(.put, "social/air", jam(by: "owner"))
+            for one in [skip, back, move] { #expect(try await owner.status(.post, "social/air/Ola/moves", one) == .forbidden) }
+            #expect(try await asks().isEmpty)
+            // Allowed, everything goes to her phone. Not from somebody who isn't in it.
+            _ = try await ola.send(.put, "social/air", jam(steer: true, did: JamDid(number: 1, by: "owner", what: "skip", title: "One")))
+            let now = try await owner.get(AirNow.self, "social/air/Ola")
+            #expect(now.jam?.steer == true && now.jam?.on == "x" && now.jam?.did == JamDid(number: 1, by: "owner", what: "skip", title: "One"))
+            for one in [skip, back, move] { #expect(try await owner.status(.post, "social/air/Ola/moves", one) == .noContent) }
+            #expect(try await asks() == [skip, back, move])
+            #expect(try await kim.status(.post, "social/air/Ola/moves", skip) == .notFound)
+        }
+    }
+
+    @Test func aReactionReachesEveryoneInTheJam() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { try await phone.share() }
+            #expect(try await ola.get(ServerInfo.self, "info").features?.contains("reactions") == true)
+            let to = "social/air/Ola/reactions", heart = JamReaction(what: JamReaction.all[0]), fire = JamReaction(what: JamReaction.all[1])
+            func jam() -> AirState { AirState(song: Self.song("One"), playing: true, position: 0, jam: AirJam(id: "j1", with: ["owner"])) }
+            func sent(_ all: [JamReaction]?) -> [String] { (all ?? []).map { "\($0.by ?? "") \($0.what)" } }
+            _ = try await ola.send(.put, "social/air", jam())
+            // Asked in and not there yet, or not asked: neither has anything to say.
+            #expect(try await owner.status(.post, to, heart) == .notFound)
+            #expect(try await kim.status(.post, to, heart) == .notFound)
+            var now = try await owner.get(AirNow.self, "social/air/Ola")
+            #expect(now.reactions == [])
+            let desk = try await ola.get(JamDesk.self, "social/air"), version = now.version
+
+            // Both are answered at once, the host and the other, while they're waiting for something to happen.
+            async let host = ola.get(JamDesk.self, "social/air?after=\(desk.version)")
+            async let guest = owner.get(AirNow.self, "social/air/Ola?after=\(version)")
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(try await owner.status(.post, to, heart) == .noContent)
+            let (atHost, atGuest) = (try await host, try await guest)
+            #expect(sent(atHost.reactions) == ["owner ❤️"] && sent(atGuest.reactions) == ["owner ❤️"])
+            // The host's own, and what's newer has the higher number. What's on stays through it.
+            #expect(try await ola.status(.post, to, fire) == .noContent)
+            _ = try await ola.send(.put, "social/air", jam())
+            now = try await owner.get(AirNow.self, "social/air/Ola?after=\(atGuest.version)")
+            #expect(sent(now.reactions) == ["owner ❤️", "Ola 🔥"])
+            #expect(try #require(now.reactions?.last?.number) > #require(now.reactions?.first?.number))
+            #expect(sent(try await ola.get(JamDesk.self, "social/air?after=\(atHost.version)").reactions).count == 2)
+
+            // It's one of five, not a way to write, and not without end.
+            #expect(try await owner.status(.post, to, JamReaction(what: "hello")) == .badRequest)
+            for _ in 1 ..< JamReaction.most { #expect(try await owner.status(.post, to, heart) == .noContent) }
+            #expect(try await owner.status(.post, to, heart) == .conflict)
+            w.clock.advance(JamReaction.kept + 1)
+            #expect(try await owner.get(AirNow.self, "social/air/Ola").reactions == [])
+            #expect(try await owner.status(.post, to, heart) == .noContent)
+        }
+    }
+
+    @Test func whoLeftOrSaidNoCanBeAskedAgain() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { try await phone.share() }
+            func news(_ phone: Phone) async throws -> Int { try await phone.get(SocialNews.self, "social/news").version }
+            func jam(_ again: [String: Int]? = nil) -> AirState {
+                AirState(song: Self.song("One"), playing: true, position: 0, jam: AirJam(id: "j1", with: ["owner", "Kim"], again: again))
+            }
+            func seen(_ phone: Phone) async throws -> String? { try await phone.social().people.first { $0.name == "Ola" }?.jam }
+            _ = try await ola.send(.put, "social/air", jam())
+            _ = try await owner.get(AirNow.self, "social/air/Ola")
+            #expect(try await seen(owner) == "j1")
+            // The app was closed: nobody says so, but after a while they aren't in it.
+            w.clock.advance(41)
+            _ = try await ola.send(.put, "social/air", jam())
+            #expect(try await ola.get(JamDesk.self, "social/air").listeners.isEmpty)
+            let before = (try await news(owner), try await news(kim))
+            _ = try await ola.send(.put, "social/air", jam(["owner": 1]))
+            // Told anew, as of another jam, and only them. How often isn't anybody else's business.
+            #expect(try await news(owner) != before.0)
+            #expect(try await news(kim) == before.1)
+            #expect(try await seen(owner) == "j1/1")
+            #expect(try await seen(kim) == "j1")
+            #expect(try await owner.get(AirNow.self, "social/air/Ola").jam?.again == nil)
+            let told = try await news(owner)
+            _ = try await ola.send(.put, "social/air", jam(["owner": 1]))
+            #expect(try await news(owner) == told)
+            #expect(try await ola.get(JamDesk.self, "social/air").listeners == ["owner"])
+        }
+    }
+
+    /// The same recording is on two albums here, each with its own cover: the others hear it off the one it's played from.
+    @Test func aSongOnTwoAlbumsIsTheOneThatsPlayed() async throws {
+        let w = try await SocialTests.world { w in
+            try SocialTests.album(w.config.library.appending(path: "Band - Aaa"), ["Twin"])
+            try SocialTests.album(w.config.library.appending(path: "Band - Mmm"), ["Twin", "Twin (Live)"])
+            try SocialTests.album(w.config.library.appending(path: "Band - Zed 2- Late"), ["Twin"])
+        }
+        try await Self.phones(w) { owner, ola, _, _ async throws in
+            for phone in [owner, ola] { try await phone.share() }
+            let copies = try await owner.get([FoundSong].self, "social/songs?q=twin")
+            #expect(copies.count == 4)
+            func heard(_ title: String, _ album: String?) async throws -> FoundSong? {
+                var song = copies[0]
+                (song.title, song.album) = (title, album)
+                let name = SongName(title: title, artist: "Band", album: album, seconds: song.seconds)
+                _ = try await ola.send(.put, "social/air", AirState(song: name, playing: true, position: 0))
+                return try await owner.get(AirNow.self, "social/air/Ola").song
+            }
+            for copy in copies {
+                let there = try await heard(copy.title, copy.album)
+                #expect(there?.track?.id == copy.track?.id && there?.albumID == copy.albumID, "\(copy.title), \(copy.album ?? "")")
+            }
+            // As the tags have it, and the folder can't.
+            let late = copies.first { $0.album?.hasPrefix("Zed") == true }
+            #expect(try await heard("Twin", "ZED 2: Late")?.albumID == late?.albumID)
+            // From an album that isn't here, or without saying which, it's still found.
+            #expect(try await heard("Twin", "Elsewhere")?.track?.title == "Twin")
+            #expect(try await heard("Twin", nil)?.track?.title == "Twin")
+        }
+    }
+
+    /// The server has the song, only not off the album it's played from: it does till the right one has come.
+    @Test func inAJamTheCopyThatsPlayedGoesToEveryone() async throws {
+        let w = try await SocialTests.world { w in
+            try SocialTests.album(w.config.library.appending(path: "Band - Aaa"), ["Twin"])
+            try SocialTests.album(w.ola.appending(path: "Band - Hers"), ["Secret", "Twin"])
+        }
+        try await Self.phones(w) { owner, ola, _, _ async throws in
+            for phone in [owner, ola] { try await phone.share() }
+            func name(_ album: String?, _ seconds: Double) -> SongName { SongName(title: "Twin", artist: "Band", album: album, seconds: seconds) }
+            func heard(_ song: SongName) async throws -> FoundSong? {
+                _ = try await ola.send(.put, "social/air", AirState(song: song, playing: true, position: 0, jam: AirJam(id: "j1", with: ["owner"])))
+                return try await owner.get(AirNow.self, "social/air/Ola").song
+            }
+            func lend(_ song: SongName, exact: Bool? = true) async throws -> LendAnswer {
+                try JoinTests.decode(LendAnswer.self, try await ola.send(.post, "social/lend", LendRequest(to: ["owner"], songs: [song], passing: true, exact: exact)))
+            }
+            // Off the same album and as long, give or take how a phone measures it.
+            #expect(try await heard(name("aaa", 201))?.exact == true)
+            #expect(try await lend(name("Aaa", 201)) == LendAnswer(tickets: [nil], spare: [false]))
+            // Another edit of it isn't it, for an older app neither.
+            let edit = try await heard(name("Aaa", 204))
+            #expect(edit?.track == nil && edit?.exact == false)
+            #expect(try await lend(name("Aaa", 204), exact: nil).tickets != [nil])
+
+            // Only on her phone, off another album. An older app gets by with what there is.
+            let zed = name("Zed", 200.4), near = try await heard(zed)
+            #expect(near?.track != nil && near?.exact == false)
+            #expect(try await lend(zed, exact: nil).tickets == [nil])
+            let answer = try await lend(zed), ticket = try #require(answer.tickets[0])
+            #expect(answer.spare == [true])
+            let file = w.root.appending(path: "phone/Twin.flac")
+            try SocialTests.song(file, "Twin", album: "Zed")
+            let sent = try await ola.client.execute(uri: "/v1/social/lend/\(ticket)?name=Twin.flac", method: .put, headers: JoinTests.bearer(ola.token), body: ByteBuffer(data: try Data(contentsOf: file)))
+            #expect(sent.status == .noContent)
+            let there = try await heard(zed)
+            #expect(there?.exact == true && there?.track?.lent == true && there?.albumID != near?.albumID)
+            #expect(try await lend(zed).tickets == [nil])
+            // She has renamed the album on her phone: it's what she calls it that counts, once it's sent.
+            let renamed = name("My mix", 200)
+            #expect(try await heard(renamed)?.exact == false)
+            let again = try #require(try await lend(renamed).tickets[0])
+            _ = try await ola.client.execute(uri: "/v1/social/lend/\(again)?name=Twin.flac", method: .put, headers: JoinTests.bearer(ola.token), body: ByteBuffer(data: try Data(contentsOf: file)))
+            #expect(try await heard(renamed)?.exact == true)
+
+            // In her own folder on the server: it's his to hear without her phone sending anything.
+            let hers = name("Hers", 200)
+            #expect(try await heard(hers)?.exact == false)
+            #expect(try await lend(hers).tickets == [nil])
+            #expect(try await heard(hers)?.exact == true)
+            // Nothing to play till it comes.
+            let new = try await lend(SongName(title: "New", artist: "Band", album: "Zed", seconds: 100))
+            #expect(new.tickets != [nil] && new.spare == [false])
+        }
+    }
+
+    /// Out of step isn't gone, and everyone who's in hears of it at once, not only the host.
+    @Test func whoIsOutOfStepIsStillInTheJam() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { try await phone.share() }
+            let on = AirState(song: Self.song("One"), playing: true, position: 0, jam: AirJam(id: "j1", with: ["owner", "Kim"]))
+            _ = try await ola.send(.put, "social/air", on)
+            /// What Kim is told next, and how long that took.
+            func next(_ after: AirNow, _ act: () async throws -> Void) async throws -> AirNow {
+                let began = ContinuousClock.now
+                async let told = kim.get(AirNow.self, "social/air/Ola?after=\(after.version)")
+                try await Task.sleep(for: .milliseconds(150))
+                try await act()
+                let now = try await told
+                #expect(ContinuousClock.now - began < .seconds(5))
+                return now
+            }
+            func desk() async throws -> JamDesk { try await ola.get(JamDesk.self, "social/air") }
+            var now = try await kim.get(AirNow.self, "social/air/Ola")
+            #expect(now.listeners == ["Kim"] && now.aside == [])
+            now = try await next(now) { _ = try await owner.get(AirNow.self, "social/air/Ola") }
+            #expect(now.listeners == ["Kim", "owner"] && now.aside == [])
+            now = try await next(now) { _ = try await owner.status(.delete, "social/air/Ola?apart=1") }
+            #expect(now.listeners == ["Kim"] && now.aside == ["owner"])
+            let seen = try await desk()
+            #expect(seen.aside == ["owner"] && seen.listeners == ["Kim"])
+            // Looking whether it's still on keeps them there, and isn't news. Back in step is.
+            _ = try await owner.get(AirNow.self, "social/air/Ola?apart=1")
+            now = try await next(now) { _ = try await owner.get(AirNow.self, "social/air/Ola") }
+            #expect(now.listeners == ["Kim", "owner"] && now.aside == [])
+            // From an app that doesn't say which it is, they've gone until it looks.
+            now = try await next(now) { _ = try await owner.status(.delete, "social/air/Ola") }
+            #expect(now.listeners == ["Kim"] && now.aside == [])
+            now = try await next(now) { _ = try await owner.get(AirNow.self, "social/air/Ola?apart=1") }
+            #expect(now.aside == ["owner"])
+            now = try await next(now) { _ = try await owner.status(.delete, "social/air/Ola") }
+            #expect(now.aside == [] && now.listeners == ["Kim"])
+            // Closed without a word.
+            _ = try await owner.get(AirNow.self, "social/air/Ola?apart=1")
+            w.clock.advance(61)
+            _ = try await ola.send(.put, "social/air", on)
+            let left = try await desk()
+            #expect(left.aside == [] && left.listeners == [])
+            // Without a jam there's nothing to be in.
+            _ = try await ola.send(.put, "social/air", AirState(song: Self.song("One"), playing: true, position: 0))
+            _ = try await owner.get(AirNow.self, "social/air/Ola?apart=1")
+            #expect(try await kim.get(AirNow.self, "social/air/Ola").aside == nil)
+        }
+    }
+
     /// The bytes of a song the server hasn't got.
     static func file(_ title: String, _ w: World) throws -> Data {
         let url = w.root.appending(path: "phone/\(title).flac")

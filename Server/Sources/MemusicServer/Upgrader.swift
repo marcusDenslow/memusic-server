@@ -13,6 +13,8 @@ public actor Upgrader {
         var wanted: UpgradeWanted
         var quality: ImportQuality
         var user: String
+        /// Not out of the owner's folder (`KeepRule`).
+        var own: Bool?
     }
 
     private let auth: Auth
@@ -36,13 +38,13 @@ public actor Upgrader {
     public func start() { work() }
 
     /// Adds albums to look for. One already looked for (by its key) starts over, so "try again" is the same call.
-    func add(_ request: UpgradeRequest, user: String) -> [UpgradeStatus] {
+    func add(_ request: UpgradeRequest, user: String, own: Bool = false) -> [UpgradeStatus] {
         let now = Date().timeIntervalSince1970
         for album in request.albums {
             records.removeAll { $0.user == user && $0.status.key == album.key }
             let status = UpgradeStatus(key: album.key, title: album.title, artist: album.artist, format: album.format,
                                        state: "waiting", created: now)
-            records.append(Record(status: status, wanted: album, quality: request.quality, user: user))
+            records.append(Record(status: status, wanted: album, quality: request.quality, user: user, own: own ? true : nil))
         }
         store.save(records)
         log("upgrade for \(user): \(request.albums.count) \(request.albums.count == 1 ? "album" : "albums") to find lossless (\(request.quality.rawValue))")
@@ -79,7 +81,7 @@ public actor Upgrader {
                 lastTurn[r.user] = .now
                 set(r.status.key, user: r.user) { $0.state = "searching" }
                 let who = await auth.requester(r.user, background: true)
-                let found = await Requester.$current.withValue(who) { await self.match(r.wanted, quality: r.quality) }
+                let found = await Requester.$current.withValue(who) { await self.match(r.wanted, quality: r.quality, own: r.own == true) }
                 // Forgotten while it was being looked for: drop what was found.
                 guard records.contains(where: { $0.status.key == r.status.key && $0.user == r.user }) else { continue }
                 if let found {
@@ -119,7 +121,7 @@ public actor Upgrader {
 
     /// "artist album" first, then the album's name alone (some sources block some names), where the artist then has
     /// to show in the result itself.
-    private func match(_ album: UpgradeWanted, quality: ImportQuality) async -> (offer: Offer, alternates: [Offer])? {
+    private func match(_ album: UpgradeWanted, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
         let title = Self.bareAlbum(album.title)
         guard !comparable(title).isEmpty else { return nil }
         var queries = [title]
@@ -132,11 +134,11 @@ public actor Upgrader {
                 try? await Task.sleep(for: .milliseconds(800))
                 results = await searches.results(results.id) ?? results
             }
-            let fits = results.candidates.enumerated().filter { Self.fits($0.element, album) }
+            let fits = results.candidates.enumerated().filter { Self.fits($0.element, album) && !(own && searches.owned.contains($0.element.source)) }
             guard let best = fits.min(by: {
                 Importer.rank($0.element, quality) * 1000 + $0.offset < Importer.rank($1.element, quality) * 1000 + $1.offset
             }) else { continue }
-            if let picked = await searches.pick(best.element.id) {
+            if let picked = await searches.pick(best.element.id, own: own) {
                 // Lossless stays lossless: no falling back on an MP3 if this copy fails.
                 return (picked.offer, picked.alternates.filter { $0.candidate.tier == 0 })
             }

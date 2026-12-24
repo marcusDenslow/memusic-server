@@ -161,6 +161,7 @@ public actor Joins {
         recent.append(t)
 
         let user = try Self.validName(body.user)
+        guard !Words.areFoul(user) else { throw HTTPError(.badRequest, message: "Pick another name.") }
         let device = Self.deviceName(body.device)
         log("join: \(user) asks from \(device) at \(from)")
         guard !(await auth.nameTaken(user)) else { throw taken(user, from) }

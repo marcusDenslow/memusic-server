@@ -284,6 +284,24 @@ public struct RetentionSetting: Codable, Sendable, Equatable {
     }
 }
 
+/// Whose music somebody may copy to their phone. An app that keeps to "only what you got yourself" sends this header with
+/// everything it asks (an app that only downloads what's yours does). The server then never makes a request out of someone else's copy: not
+/// from its owner's folder, and not by sharing one download between two people who both asked. It gets them one of their
+/// own instead. Playing is never limited. The server's owner can lift it for everyone (`DownloadSetting`). (Servers with
+/// "keeps".)
+public enum KeepRule {
+    public static let header = "Memusic-Keep"
+    public static let own = "own"
+}
+
+/// `GET` / `PUT /v1/owner/downloads`: whether everyone on the server may copy everything on it to their phones, also from an
+/// app that keeps to `KeepRule`. Off unless the owner says so.
+public struct DownloadSetting: Codable, Sendable, Equatable {
+    public var everyone: Bool
+
+    public init(everyone: Bool) { self.everyone = everyone }
+}
+
 /// `POST /v1/invites` (the owner's phones and the server's command line): an invite link for someone, made a user of
 /// their own if they aren't one yet.
 public struct InviteRequest: Codable, Sendable {

@@ -39,6 +39,8 @@ public actor Pipeline {
         var keep: Bool?
         /// The request this is a +1's own copy of.
         var of: String?
+        /// The request this was made for: somebody wanted the same, as one of their own (`Social.Taker.own`).
+        var after: String?
     }
 
     private let config: ServerConfig
@@ -56,7 +58,7 @@ public actor Pipeline {
     /// Told whenever something is filed into the library or a user's folder (the catalogue looks again).
     private var onFiled: (@Sendable () async -> Void)?
     /// Asked when a request is ready: who else wants it.
-    private var wanting: (@Sendable (Job) async -> [String])?
+    private var wanting: (@Sendable (Job) async -> [Social.Taker])?
     /// When each running fetch started (or picked up after a restart).
     private var fetchStarted: [String: Date] = [:]
     /// Play-now requests: tracks that have landed and wait for their check, one checker per request.
@@ -66,6 +68,7 @@ public actor Pipeline {
     nonisolated let shelf: Shelf
     /// Who got each album, written down as it's filed: for "brought here by" in the catalogue.
     nonisolated let provenance: Provenance
+    private let keeping: Keeping
     /// Whether each song is the song it says, by its sound (AcoustID). nil when it's off; `songCheckOff` says why.
     private let songCheck: SongCheck?
     private let songCheckOff: String?
@@ -87,6 +90,7 @@ public actor Pipeline {
         self.sources = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         shelf = Shelf(file: config.data.appending(path: "shelf.json"))
         provenance = Provenance(file: config.data.appending(path: "brought.json"))
+        keeping = Keeping(config: config)
         songCheck = SongCheck.make(config)
         songCheckOff = SongCheck.unavailable(config)
         store = JSONFile(url: config.data.appending(path: "jobs.json"))
@@ -97,7 +101,7 @@ public actor Pipeline {
 
     /// `who`: whoever gave a request a +1 and may still have it. Asked for each one that's ready, those from before a
     /// restart included.
-    func whenReady(_ who: @escaping @Sendable (Job) async -> [String]) async {
+    func whenReady(_ who: @escaping @Sendable (Job) async -> [Social.Taker]) async {
         wanting = who
         for job in records.filter({ $0.job.state == .ready && $0.of == nil }).map(\.job) { await shareAll(job) }
     }
@@ -194,12 +198,14 @@ public actor Pipeline {
     // MARK: For those who +1'd
 
     private func shareAll(_ job: Job) async {
-        for user in await wanting?(job) ?? [] { await share(job.id, with: user) }
+        for taker in await wanting?(job) ?? [] { await share(job.id, with: taker) }
     }
 
     /// Someone else's own copy of a request that's ready. Once each, however often it's asked for; nothing when it isn't
-    /// ready yet (they get it when it is) or not any more.
-    func share(_ id: String, with user: String) async {
+    /// ready yet (they get it when it is) or not any more. One who wants their own gets a request of their own instead.
+    func share(_ id: String, with taker: Social.Taker) async {
+        let user = taker.user
+        guard !taker.own else { return again(id, for: user) }
         guard let r = record(id), r.job.state == .ready, r.of == nil, r.job.user != user, let item = r.item,
               !records.contains(where: { $0.of == id && $0.job.user == user }) else { return }
         let copy = "j" + randomToken(10), source = folder(id), target = folder(copy), fm = FileManager.default
@@ -234,9 +240,27 @@ public actor Pipeline {
         await notifier.ready(job, theirs)
     }
 
+    /// The same, asked for once more on somebody's own behalf: fetched, checked and filed as theirs. Never out of someone's
+    /// own folder: without another copy to be had, there's nothing for them.
+    private func again(_ id: String, for user: String) {
+        guard let r = record(id), r.job.state == .ready, r.of == nil, r.job.user != user,
+              !records.contains(where: { $0.after == id && $0.job.user == user }) else { return }
+        let copies = ([r.offer] + r.alternates).filter { sources[$0.candidate.source]?.archivesDeliveries == true }
+        guard let first = copies.first else { return }
+        let job = add(first, alternates: Array(copies.dropFirst()), playlist: nil, user: user)
+        guard let i = index(job.id) else { return }
+        records[i].after = id
+        records[i].job.from = r.job.user
+        // Where the other's came from is between the server and them.
+        records[i].job.candidate.context = nil
+        save()
+    }
+
     /// The +1 was taken back: their copy goes, unless their phone has it already.
     func unshare(_ id: String, from user: String) async {
-        for r in records where r.of == id && r.job.user == user && r.job.state == .ready { _ = await cancel(r.job.id, for: user) }
+        for r in records where r.job.user == user && (r.of == id && r.job.state == .ready || r.after == id && r.job.state != .delivered) {
+            _ = await cancel(r.job.id, for: user)
+        }
     }
 
     /// Every request a playlist import made, whatever state it's in: on the phone already (only the list entry goes),
@@ -572,6 +596,13 @@ public actor Pipeline {
         }
     }
 
+    /// Why what was heard throws this copy out, if it does. What the owner has is what they put there: only noted.
+    private func misheard(_ i: Int) -> String? {
+        let candidate = records[i].offer.candidate
+        guard sources[candidate.source]?.archivesDeliveries != false else { return nil }
+        return SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
+    }
+
     private func checked(_ id: String, _ verdict: Verdict) async {
         busy.remove(id)
         guard let i = index(id), records[i].job.state == .verifying else { return }
@@ -579,7 +610,7 @@ public actor Pipeline {
         for n in records[i].job.checks?.indices ?? 0 ..< 0 where records[i].job.checks?[n].state != "done" {
             records[i].job.checks?[n].state = "skipped"
         }
-        let misheard = verdict.isRejected ? nil : SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
+        let misheard = verdict.isRejected ? nil : misheard(i)
         // A fake known by its blocks: say whose they are.
         let found = verdict == .transcode(Verifier.noCliff) ? records[i].job.checks?.first { $0.blocks != nil }?.label : nil
         let label = found ?? verdict.label
@@ -687,7 +718,7 @@ public actor Pipeline {
         records[i].job.checks?[n].heard = heard
         note(i, "check", "\(name): \(Self.explain(verdict, report))")
         if let heard, let line = Self.explain(heard) { note(i, "check", "\(name): \(line)") }
-        let misheard = verdict.isRejected ? nil : SongCheck.rejects(records[i].job.checks ?? [], kind: records[i].job.candidate.kind)
+        let misheard = verdict.isRejected ? nil : misheard(i)
         if verdict.isRejected || misheard != nil {
             records[i].job.verdict = verdict
             let r = records[i]
@@ -722,6 +753,9 @@ public actor Pipeline {
         let trackID = stableID("t", "stream|\(id)|\(attempt)|\(name)")
         await shelf.add(track: trackID, file: file, album: albumID, folder: album ? folder(id) : nil,
                         user: r.job.user ?? "", keep: r.keep ?? true)
+        // Out of the owner's own folder, it's the owner's, whoever plays it.
+        let owned = sources[candidate.source]?.archivesDeliveries == false, owners = await auth.isOwner(r.job.user)
+        let theirs = !owned || owners || keeping.everyone
         // The record may have moved on while the shelf was busy.
         guard let i = index(id), records[i].job.attempt == attempt else { return }
         var detail = records[i].job.playable ?? CatalogAlbumDetail(
@@ -730,8 +764,11 @@ public actor Pipeline {
                                 year: candidate.year, songs: 0, seconds: 0, bytes: 0, hasCover: false),
             tracks: [])
         guard !detail.tracks.contains(where: { $0.id == trackID }) else { return }
-        detail.tracks.append(CatalogTrack(id: trackID, title: t.title, artist: t.artist ?? detail.album.artist, number: t.number,
-                                          seconds: t.seconds, bytes: t.bytes, format: t.format, file: name))
+        var track = CatalogTrack(id: trackID, title: t.title, artist: t.artist ?? detail.album.artist, number: t.number,
+                                 seconds: t.seconds, bytes: t.bytes, format: t.format, file: name)
+        track.keep = theirs
+        detail.album.keep = theirs
+        detail.tracks.append(track)
         detail.tracks.sort { ($0.number ?? .max, $0.file) < ($1.number ?? .max, $1.file) }
         detail.album.songs = detail.tracks.count
         detail.album.seconds = detail.tracks.reduce(0) { $0 + $1.seconds }
@@ -780,6 +817,8 @@ public actor Pipeline {
         if kept {
             if item.kind == .album, let user = r.job.user { await provenance.filed(target, by: user) }
             filed()
+        } else if !archives, !(await auth.isOwner(r.job.user)) {
+            await provenance.filed(target, by: await auth.owner)
         }
         log("job \(id): played, filed in \(place)")
     }

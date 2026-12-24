@@ -69,10 +69,10 @@ enum InvitePage {
         """
     }
 
-    /// "Get meMusic" linking to the website (which has the App Store link) when the server knows it.
+    /// "Get Homespun" linking to the website (which has the App Store link) when the server knows it.
     static func get(_ config: ServerConfig) -> String {
-        guard let site = config.siteURL else { return "Install meMusic from the App Store first" }
-        return "<a href=\"\(escape(site))\">Get meMusic</a> first"
+        guard let site = config.siteURL else { return "Install Homespun from the App Store first" }
+        return "<a href=\"\(escape(site))\">Get Homespun</a> first"
     }
 
     static func escape(_ s: String) -> String {

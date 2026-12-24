@@ -7,6 +7,36 @@ import Foundation
 /// one folder below it (Playlists/), so a line reads "../Music/Album/01 - Song.flac".
 public enum M3U {
     public static let descriptionTag = "#MEMUSIC-DESCRIPTION:"
+    /// Before a song that plays from a server: what it is, since there's no file here to read that from. Its path is its id
+    /// ("../stream/memusic/<album>/<track>"), which other players find nothing at and pass over.
+    public static let streamTag = "#MEMUSIC-STREAM:"
+
+    /// A server's song, as a playlist remembers it.
+    public struct Streamed: Codable, Sendable, Equatable {
+        public var meta: TrackMeta
+        /// The file's extension on the server ("flac").
+        public var ext: String
+
+        public init(meta: TrackMeta, ext: String) {
+            self.meta = meta
+            self.ext = ext
+        }
+    }
+
+    /// The line before a server song's path; nil for a song that's a file here.
+    public static func streamLine(_ track: Track) -> String? {
+        guard track.id.hasPrefix("stream/") else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        // One line whatever's in the tags: JSON writes a line break as \n.
+        guard let data = try? encoder.encode(Streamed(meta: track.untouched.meta, ext: track.url.pathExtension)) else { return nil }
+        return streamTag + String(decoding: data, as: UTF8.self)
+    }
+
+    public static func streamed(_ line: String) -> Streamed? {
+        guard line.hasPrefix(streamTag) else { return nil }
+        return try? JSONDecoder().decode(Streamed.self, from: Data(line.dropFirst(streamTag.count).utf8))
+    }
 
     /// Writes the whole playlist. `root` is the folder the tracks' ids are relative to.
     public static func write(_ tracks: [Track], description: String?, to file: URL, root: URL) {
@@ -27,10 +57,10 @@ public enum M3U {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Two lines per song: #EXTINF, then the path. `prefix` climbs from the playlist's folder to Documents ("../").
+    /// Two lines per song: #EXTINF, then the path (a server's song has one more between them, `streamTag`). `prefix` climbs from the playlist's folder to Documents ("../").
     public static func entries(for tracks: [Track], prefix: String) -> [String] {
         tracks.flatMap { t in
-            ["#EXTINF:\(Int(t.duration.rounded())),\(t.artist.map { "\($0) - " } ?? "")\(t.title)", prefix + t.id]
+            ["#EXTINF:\(Int(t.duration.rounded())),\(t.artist.map { "\($0) - " } ?? "")\(t.title)", streamLine(t), prefix + t.id].compactMap { $0 }
         }
     }
 

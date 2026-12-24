@@ -287,3 +287,16 @@ private func encoded(blocks: Int, step: Float?, skipping: Int) -> [Float] {
     let server = Loudness(trackGain: -5, albumGain: -4)
     #expect(tags.merged(with: server) == Loudness(trackGain: -3, albumGain: -4))
 }
+
+// MARK: Words
+
+@Test(arguments: [
+    "kys", "K.Y.S", "just k y s ok", "k1ll y0urself", "Kill yourself!", "you r4pist", "RÄPE", "spics", "go die, please",
+])
+func foulWords(text: String) { #expect(Words.areFoul(text)) }
+
+@Test(arguments: [
+    "", "Damn, this is fucking good", "Scunthorpe", "Grape soda", "Rapeseed fields", "Therapist", "Spice Girls", "Kill Bill", "1999", "I'd die for this one",
+    "Don't go, Diego", "Snigger", "Kim & Ola", "Chinking glasses", "A 5 4 3 2 1", "Pakistan '99", "Negroni", "🎧🎧",
+])
+func fairWords(text: String) { #expect(!Words.areFoul(text)) }

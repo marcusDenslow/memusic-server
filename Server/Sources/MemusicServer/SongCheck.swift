@@ -204,12 +204,19 @@ public actor SongCheck {
         }
         let x = norm(a), y = norm(b)
         guard !x.isEmpty, !y.isEmpty else { return false }
-        return x == y || (min(x.count, y.count) >= 4 && (x.contains(y) || y.contains(x)))
+        if x == y || (min(x.count, y.count) >= 4 && (x.contains(y) || y.contains(x))) { return true }
+        // A name in between, or a double surname: "Clara Schumann" and "Clara Wieck-Schumann".
+        func words(_ s: String) -> Set<String> {
+            Set(s.split { !$0.isLetter && !$0.isNumber }.map { comparable(String($0)) }.filter { !$0.isEmpty })
+        }
+        let some = words(a), others = words(b)
+        return min(some.count, others.count) >= 2 && (some.isSubset(of: others) || others.isSubset(of: some))
     }
 
     /// Whether what was heard throws the copy out, and why, in the words a request's story uses. A single song:
     /// if it's someone else's. An album: when two or more tracks, and at least a third of those AcoustID knew, are
-    /// someone else's. One odd track in an album is only noted.
+    /// someone else's. One odd track in an album is only noted, and so is anything from a library that's already here
+    /// (`Pipeline.misheard`): that's the owner's own file, and there's no other copy to try.
     static func rejects(_ checks: [Job.TrackCheck], kind: Candidate.Kind) -> String? {
         let heard = checks.compactMap(\.heard)
         let wrong = heard.filter { $0.state == Job.Heard.different }

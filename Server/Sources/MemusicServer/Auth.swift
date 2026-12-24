@@ -341,6 +341,17 @@ public actor Auth {
         return true
     }
 
+    /// Someone leaving by themselves, for good: taken off like that, and nothing kept about them but the name, which stays
+    /// taken as long as what they got is filed under it.
+    func leave(_ name: String) async throws -> Bool {
+        guard try await removeUser(name) else { return false }
+        if let i = users.firstIndex(where: { $0.name == name }) {
+            (users[i].usage, users[i].ntfy, users[i].called, users[i].priority) = (nil, nil, nil, 0)
+            usersFile.save(users)
+        }
+        return true
+    }
+
     // MARK: Joining
 
     /// Names a person joining can't have: anyone's who's a user already (whatever the case), and the ones the server

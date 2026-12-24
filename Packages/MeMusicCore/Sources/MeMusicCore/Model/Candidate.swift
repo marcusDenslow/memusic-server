@@ -65,6 +65,9 @@ public struct Candidate: Codable, Hashable, Identifiable, Sendable {
     public var context: String?
     /// How many people share this same thing (the best copy is the one offered).
     public var copies: Int?
+    /// false: it's in the server owner's own folder and the one searching isn't them, so it can be played (`JobRequest.stream`)
+    /// but not kept when only their own music is theirs to keep (`KeepRule`). nil from servers without "keeps".
+    public var keep: Bool?
 
     public init(id: String, source: String, kind: Kind, title: String, artist: String?, files: Int, bytes: Int64,
                 seconds: Int?, format: String, bitDepth: Int?, sampleRate: Int?, bitrate: Int?, tier: Int,

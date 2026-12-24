@@ -38,6 +38,8 @@ services:
       MEMUSIC_JOIN: ${MEMUSIC_JOIN:-off}
       MEMUSIC_JOIN_PRIORITY: ${MEMUSIC_JOIN_PRIORITY:--1}
       MEMUSIC_PUBLIC: ${MEMUSIC_PUBLIC:-}
+      # everyone = whoever is on the server may copy all of it to their phone (own: only what they got themselves).
+      MEMUSIC_DOWNLOADS: ${MEMUSIC_DOWNLOADS:-own}
       TZ: ${TZ:-UTC}
     volumes:
       - ./data/config:/config # tokens, requests

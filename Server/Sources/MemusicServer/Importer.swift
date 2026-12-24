@@ -17,6 +17,8 @@ public actor Importer {
         /// Whose it is. Imports from before there were users are the owner's.
         var user: String?
         var created: Double?
+        /// None of its songs out of the owner's folder (`KeepRule`).
+        var own: Bool?
     }
 
     private let auth: Auth
@@ -55,12 +57,12 @@ public actor Importer {
 
     private func visible(_ r: Record, to viewer: String?) -> Bool { viewer == nil || r.user == viewer }
 
-    func add(_ request: ImportRequest, user: String) -> ImportStatus {
+    func add(_ request: ImportRequest, user: String, own: Bool = false) -> ImportStatus {
         var status = ImportStatus(id: "i" + randomToken(10), playlist: request.playlist, total: request.tracks.count,
                                   searched: 0, requested: 0, notFound: [], done: request.tracks.isEmpty)
         status.songs = request.tracks.map { ImportStatus.Song(title: $0.title, artist: $0.artist, state: "waiting") }
         records.append(Record(status: status, quality: request.quality, tracks: request.tracks, user: user,
-                              created: Date().timeIntervalSince1970))
+                              created: Date().timeIntervalSince1970, own: own ? true : nil))
         store.save(records)
         log("import “\(request.playlist)” for \(user): \(request.tracks.count) songs, \(request.quality.rawValue)")
         work()
@@ -144,7 +146,7 @@ public actor Importer {
                 let track = r.tracks[n]
                 setSong(r.status.id, n, "searching")
                 let who = await auth.requester(user, background: true)
-                let found = await Requester.$current.withValue(who) { await match(track, quality: r.quality) }
+                let found = await Requester.$current.withValue(who) { await match(track, quality: r.quality, own: r.own == true) }
                 // Removed while its song was being looked for: drop what was found.
                 guard records.contains(where: { $0.status.id == r.status.id }) else { continue }
                 var requested: Job?
@@ -201,14 +203,14 @@ public actor Importer {
     /// "artist title" first. Some sources block some names (a search with "deftones" in it can come back empty), so
     /// then the title alone, then title and album: without the artist in the words, a match must show the artist in
     /// its folder or file names. Title and length must agree either way; the quality preset picks among the rest.
-    private func match(_ track: ImportTrack, quality: ImportQuality) async -> (offer: Offer, alternates: [Offer])? {
+    private func match(_ track: ImportTrack, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
         let title = Self.bareTitle(track.title), artist = Self.mainArtist(track.artist)
         let wanted = comparable(title), who = comparable(artist)
         guard !wanted.isEmpty else { return nil }
         var queries = ["\(artist) \(title)", title]
         if let album = track.album, comparable(album) != wanted { queries.append("\(title) \(album)") }
         for (n, query) in queries.map(Self.searchable).enumerated() where !query.isEmpty {
-            if let found = await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality) {
+            if let found = await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality, own: own) {
                 return found
             }
         }
@@ -216,7 +218,7 @@ public actor Importer {
     }
 
     private func attempt(_ query: String, wanted: String, artist: String?, track: ImportTrack,
-                         quality: ImportQuality) async -> (offer: Offer, alternates: [Offer])? {
+                         quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
         if let who = Requester.current { await auth.count(who.user, .search) }
         var results = await searches.start(query)
         let deadline = Date().addingTimeInterval(40)
@@ -225,7 +227,7 @@ public actor Importer {
             results = await searches.results(results.id) ?? results
         }
         let fits = results.candidates.enumerated().filter { _, c in
-            guard c.kind == .song, !c.flags.contains(.tooSmall) else { return false }
+            guard c.kind == .song, !c.flags.contains(.tooSmall), !(own && searches.owned.contains(c.source)) else { return false }
             let title = comparable(c.title)
             guard title.contains(wanted) || wanted.contains(title), title.count >= wanted.count / 2 else { return false }
             if let a = track.seconds, let b = c.seconds, abs(a - b) > 6 { return false } // another version
@@ -235,7 +237,7 @@ public actor Importer {
         // Quality preset first, then the server's own ranking (the order results came in).
         guard let best = fits.min(by: { Self.rank($0.element, quality) * 1000 + $0.offset < Self.rank($1.element, quality) * 1000 + $1.offset })
         else { return nil }
-        guard let picked = await searches.pick(best.element.id) else { return nil }
+        guard let picked = await searches.pick(best.element.id, own: own) else { return nil }
         return (picked.offer, picked.alternates)
     }
 

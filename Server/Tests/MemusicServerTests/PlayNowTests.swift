@@ -7,18 +7,22 @@ import Testing
 /// each track is offered the moment it lands and passes its check, the request never reaches the inbox, and at the end
 /// it's filed in the library with the shelf still serving every track it offered.
 @Suite(.serialized) struct PlayNowTests {
-    /// A source that copies its files into the request's folder one by one, a moment apart, saying so as each lands.
+    /// A source that copies its files into the request's folder one by one, a moment apart, saying so as each lands. The last
+    /// one waits until something has been offered: how long a check takes is up to the machine.
     actor SlowSource: Source {
         nonisolated let id = "slow"
         nonisolated let name = "Slow"
         nonisolated let archivesDeliveries = true
         let files: [URL]
         let gap: Duration
+        private var offered = false
 
-        init(files: [URL], gap: Duration = .milliseconds(1200)) {
+        init(files: [URL], gap: Duration = .milliseconds(300)) {
             self.files = files
             self.gap = gap
         }
+
+        func handOverTheLast() { offered = true }
 
         func status() async -> SourceStatus { SourceStatus(id: id, name: name, ready: true) }
         nonisolated func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error> { AsyncThrowingStream { $0.finish() } }
@@ -28,6 +32,8 @@ import Testing
         func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
             for (n, file) in files.enumerated() {
                 try await Task.sleep(for: gap)
+                let patience = Date.now.addingTimeInterval(30)
+                while n == files.count - 1, !offered, Date.now < patience { try await Task.sleep(for: .milliseconds(50)) }
                 await report(.progress(fraction: Double(n) / Double(files.count), speed: 1_000_000, eta: nil, place: nil))
                 try FileManager.default.copyItem(at: file, to: directory.appending(path: file.lastPathComponent))
                 await report(.landed(file.lastPathComponent))
@@ -67,7 +73,8 @@ import Testing
         let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.appending(path: "data").path])
         try config.prepare()
         let auth = try Auth(config: config)
-        let pipeline = Pipeline(config: config, auth: auth, sources: [SlowSource(files: files)])
+        let source = SlowSource(files: files)
+        let pipeline = Pipeline(config: config, auth: auth, sources: [source])
         await pipeline.start()
 
         let candidate = Candidate(id: "c1", source: "slow", kind: .album, title: "Noise", artist: "Tester", files: 3, bytes: 3_000_000,
@@ -79,12 +86,15 @@ import Testing
 
         var offeredWhileFetching = false
         var last = job
-        let deadline = Date.now.addingTimeInterval(45)
+        let deadline = Date.now.addingTimeInterval(75)
         while Date.now < deadline {
             try await Task.sleep(for: .milliseconds(250))
             guard let now = await pipeline.job(job.id, for: nil) else { continue }
             last = now
-            if now.state == .downloading, (now.playable?.tracks.count ?? 0) >= 1 { offeredWhileFetching = true }
+            if now.state == .downloading, (now.playable?.tracks.count ?? 0) >= 1 {
+                offeredWhileFetching = true
+                await source.handOverTheLast()
+            }
             if !now.isActive { break }
         }
 

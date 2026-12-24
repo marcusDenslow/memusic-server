@@ -32,6 +32,12 @@ public actor Backups {
             .sorted { $0.made > $1.made }
     }
 
+    /// Someone left for good: every backup of theirs, now and not a day later.
+    func forget(_ user: String) {
+        guard !fileSafe(user).isEmpty else { return }
+        try? FileManager.default.removeItem(at: home(user))
+    }
+
     /// Every user's, for `memusic backups`.
     func all() -> [(user: String, backups: [BackupSummary], stored: Int64)] {
         let users = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []

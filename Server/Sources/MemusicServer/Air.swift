@@ -13,14 +13,23 @@ actor Air {
         var version: Int
         /// Who's listening, and when each last asked.
         var listeners: [String: Double] = [:]
-        /// A jam: what the host's phone hasn't done yet, and whom it was last told are in.
+        /// Who went their own way and may come back, and when each last looked.
+        var aside: [String: Double] = [:]
+        /// A jam: what the host's phone hasn't done yet, and whom it was last told are in, and out of step.
         var asks: [JamDesk.Ask] = []
-        var told: [String]?
+        var told: [[String]]?
+        /// A jam: what was sent in the last few seconds, when, and the last one the host's phone has been told of.
+        var reactions: [(sent: JamReaction, at: Double)] = []
+        var seen = 0
     }
 
     /// How long a listener's question waits for something to change, and how long they count after their last one.
     static let patience: Double = 25
     static let gone: Double = 40
+    /// How soon somebody who has been answered asks again, at the latest: a phone on a bad line needs a moment.
+    static let back: Double = 15
+    /// How long somebody who's out of step counts as in the jam after they last looked: twice what a phone in a pocket takes.
+    static let away: Double = 60
     /// A jam whose host has paused and locked their phone isn't over: it says nothing until they go on.
     static let paused: Double = 300
 
@@ -62,8 +71,12 @@ actor Air {
         return there
     }
 
-    /// Whether they're on air, and with which jam, for somebody who sees them.
-    func standing(_ name: String, for user: String) -> (on: Bool, jam: String?) { (station(name, for: user) != nil, station(name, for: user)?.state.jam?.id) }
+    /// Whether they're on air, and with which jam, for somebody who sees them. Asked in again, it's as good as another jam:
+    /// their phone says so once for each.
+    func standing(_ name: String, for user: String) -> (on: Bool, jam: String?) {
+        let there = station(name, for: user), jam = there?.state.jam
+        return (there != nil, jam.map { jam in jam.again?[user].map { "\(jam.id)/\($0)" } ?? jam.id })
+    }
 
     /// Whether these two are hearing the same thing, or are asked to: then songs go from one to the other.
     func together(_ a: String, _ b: String) -> Bool {
@@ -73,6 +86,9 @@ actor Air {
         }
         return with(a, b) || with(b, a)
     }
+
+    /// On air themselves, listening to somebody, or asked into a jam that's on: songs that are only for that stay.
+    func isHearing(_ name: String) -> Bool { station(name) != nil || stations.keys.contains { together($0, name) } }
 
     /// These people can play something they couldn't: whoever they listen to is told anew.
     func heard(more people: [String]) {
@@ -94,7 +110,9 @@ actor Air {
         }
         if let jam = state.jam {
             state.jam = AirJam(id: String(jam.id.prefix(40)), by: jam.by.map { String($0.prefix(60)) }, added: min(max(jam.added, 0), state.queue?.count ?? 0),
-                               list: Social.line(jam.list, 100), with: jam.with.map { circle.others.intersection($0).sorted() }, open: jam.open)
+                               list: Social.line(jam.list, 100), with: jam.with.map { circle.others.intersection($0).sorted() }, open: jam.open,
+                               on: jam.on.map { String($0.prefix(40)) }, steer: jam.steer, again: jam.again?.filter { circle.others.contains($0.key) },
+                               did: jam.did.map { JamDid(number: $0.number, by: String($0.by.prefix(60)), what: String($0.what.prefix(10)), title: Social.line($0.title, 200)) })
         }
         state.position = min(max(state.position.isFinite ? state.position : 0, 0), 86400)
         let t = now(), old = station(user)
@@ -103,14 +121,16 @@ actor Air {
         versions += 1
         var station = old ?? Station(state: state, at: t, version: versions)
         let new = state.jam != nil && old?.state.jam?.id != state.jam?.id
-        if new { (station.asks, station.told) = ([], nil) }
+        if new { (station.asks, station.told, station.reactions) = ([], nil, []) }
         (station.state, station.at) = (state, t)
         if !same { station.version = versions }
         stations[user] = station
         if !same { wake(user) }
         // Those who are asked in, when they are.
         let asked = state.jam.map { $0.with.map(Set.init) ?? circle.others } ?? [], before = new ? [] : old?.state.jam.map { $0.with.map(Set.init) ?? circle.others } ?? []
-        ring(asked.subtracting(before).sorted())
+        // And those who are asked again: they said no, or left.
+        let again = asked.filter { state.jam?.again?[$0] ?? 0 > (new ? 0 : old?.state.jam?.again?[$0] ?? 0) }
+        ring(asked.subtracting(before).union(again).sorted())
         return listeners(of: user, circle)
     }
 
@@ -128,6 +148,20 @@ actor Air {
         return (stations[name]?.listeners ?? [:]).filter { circle.sees($0.key) && now() - $0.value < Self.gone && with?.contains($0.key) != false }.keys.sorted()
     }
 
+    /// In a jam and out of step with it. Listening along without one, somebody who does something else has just gone.
+    private func aside(of name: String, _ circle: Social.Circle) -> [String] {
+        guard let jam = station(name, for: circle.me)?.state.jam else { return [] }
+        return (stations[name]?.aside ?? [:]).filter { circle.sees($0.key) && now() - $0.value < Self.away && jam.with?.contains($0.key) != false }.keys.sorted()
+    }
+
+    /// Who's in has changed: everyone who's in hears of it, not only the host.
+    private func changed(_ name: String) {
+        versions += 1
+        stations[name]?.version = versions
+        wake(name)
+        wake(Self.desk(name))
+    }
+
     /// `GET /v1/social/air/{name}?after=`. `apart`: they were along and went their own way, and only want to know whether
     /// there's still something to come back to.
     func listen(to name: String, after version: Int?, apart: Bool = false, as user: String) async throws -> AirNow {
@@ -140,35 +174,59 @@ actor Air {
             return (circle, station)
         }
         var (circle, found) = try await look()
-        if !apart {
-            let new = stations[name]?.listeners.updateValue(now(), forKey: user) == nil
-            if new { wake(Self.desk(name)) }
+        if apart {
+            if stations[name]?.aside.updateValue(now(), forKey: user) == nil {
+                stations[name]?.listeners[user] = nil
+                changed(name)
+            }
+            miss(user, from: name, after: Self.away)
+        } else {
+            let t = now(), last = stations[name]?.listeners.updateValue(t, forKey: user)
+            if stations[name]?.aside.removeValue(forKey: user) != nil || last.map({ t - $0 >= Self.gone }) ?? true {
+                changed(name)
+                // What they're about to be told already has them in it.
+                found.version = stations[name]?.version ?? found.version
+            }
+            miss(user, from: name, after: Self.gone)
         }
         if !apart, let version, version == found.version {
             await wait(for: name)
             (circle, found) = try await look()
-            // Gone while this waited: they stay gone.
-            if stations[name]?.listeners[user] != nil { stations[name]?.listeners[user] = now() }
+            // Gone while this waited: they stay gone. Answered, an app that's still there asks again at once.
+            if !apart, stations[name]?.listeners[user] != nil {
+                stations[name]?.listeners[user] = now() - Self.gone + Self.back
+                miss(user, from: name, after: Self.back)
+            }
         }
         // Whose song it is, only if it's someone they know of.
         let seen = circle.others
         func known(_ by: String?) -> String? { by.flatMap { $0 == user || seen.contains($0) ? $0 : nil } }
         var song: FoundSong?, queue: [AirRow<FoundSong>] = [], jam = found.state.jam
         if let wanted = found.state.song {
-            let rows = found.state.queue ?? [], all = await lending.marked(await catalog.found([wanted] + rows.map(\.song), for: await social.viewer(for: user)), for: user)
+            let rows = found.state.queue ?? [], all = await lending.marked(await catalog.found([wanted] + rows.map(\.song), for: await social.viewer(for: user), together: true), for: user)
             song = all.first
             queue = zip(rows, all.dropFirst()).map { AirRow(id: $0.id, song: $1, by: known($0.by)) }
         }
-        let by = known(jam?.by)
+        let by = known(jam?.by), did = jam?.did.flatMap { known($0.by) == nil ? nil : $0 }
         jam?.by = by
+        jam?.did = did
         jam?.with = nil
         jam?.open = nil
+        jam?.again = nil
         return AirNow(version: found.version, song: song, playing: found.state.playing, position: Self.place(found.state, found.at, now()),
-                      listeners: listeners(of: name, circle), queue: queue, jam: jam)
+                      listeners: listeners(of: name, circle), aside: jam == nil ? nil : aside(of: name, circle), queue: queue, jam: jam,
+                      reactions: jam == nil ? nil : reactions(to: name, circle))
     }
 
-    func leave(_ name: String, _ user: String) {
-        if stations[name]?.listeners.removeValue(forKey: user) != nil { wake(Self.desk(name)) }
+    /// `apart`: only out of step.
+    func leave(_ name: String, _ user: String, apart: Bool = false) {
+        guard stations[name] != nil else { return }
+        let was = stations[name]?.listeners.removeValue(forKey: user) != nil, wasAside = stations[name]?.aside.removeValue(forKey: user) != nil
+        if apart, was || wasAside {
+            stations[name]?.aside[user] = now()
+            miss(user, from: name, after: Self.away)
+        }
+        if was || wasAside && !apart { changed(name) }
     }
 
     // MARK: A jam
@@ -195,10 +253,10 @@ actor Air {
     func add(_ songs: [SongName], to name: String, by user: String) async throws -> JamAnswer {
         let circle = try await jam(of: name, for: user), songs = songs.prefix(JamAnswer.most).compactMap(Together.clean)
         guard !songs.isEmpty else { throw Refusal(.bad, "Which song?") }
-        let theirs = await catalog.found(songs, for: await social.viewer(for: name))
+        let theirs = await catalog.found(songs, for: await social.viewer(for: name), together: true)
         var missing = songs.indices.map { JamAnswer.Missing(title: songs[$0].title, who: theirs[$0].track == nil && name != user ? [name] : []) }
         for other in listeners(of: name, circle) where other != user && other != name {
-            for (i, song) in await catalog.found(songs, for: await social.viewer(for: other)).enumerated() where song.track == nil { missing[i].who.append(other) }
+            for (i, song) in await catalog.found(songs, for: await social.viewer(for: other), together: true).enumerated() where song.track == nil { missing[i].who.append(other) }
         }
         // Anything can have happened while that was looked up.
         _ = try await jam(of: name, for: user)
@@ -213,6 +271,49 @@ actor Air {
         try ask(name, .init(number: 0, by: user, takeOut: String(id.prefix(40))))
     }
 
+    /// `POST /v1/social/air/{name}/moves`. What there is to do it to, the host's phone knows.
+    func move(_ move: JamMove, of name: String, by user: String) async throws {
+        _ = try await jam(of: name, for: user)
+        guard name != user, let jam = stations[name]?.state.jam, jam.on != nil else { throw Refusal(.bad, "That can't be done to this jam.") }
+        guard jam.steer == true else { throw Refusal(.forbidden, "Only \(name) controls the music.") }
+        func id(_ text: String?) -> String? { text.map { String($0.prefix(40)) } }
+        try ask(name, .init(number: 0, by: user, move: JamMove(on: id(move.on) ?? "", skip: move.skip, to: id(move.to), back: move.back, song: id(move.song), before: id(move.before))))
+    }
+
+    /// `POST /v1/social/air/{name}/reactions`, by whoever hears the jam, its host too.
+    func react(_ what: String, to name: String, by user: String) async throws {
+        _ = try await jam(of: name, for: user)
+        guard JamReaction.all.contains(what) else { throw Refusal(.bad, "That can't be sent.") }
+        guard var there = stations[name], name == user || there.listeners[user].map({ now() - $0 < Self.gone }) == true else { throw Refusal(.gone, "You're not in \(name)'s jam.") }
+        let t = now()
+        there.reactions.removeAll { t - $0.at > JamReaction.kept }
+        guard there.reactions.count(where: { $0.sent.by == user }) < JamReaction.most else { throw Refusal(.tooMany, "One moment.") }
+        // Told by `changed`, which counts one further.
+        there.reactions.append((JamReaction(number: versions + 1, by: user, what: what), t))
+        stations[name] = there
+        changed(name)
+    }
+
+    /// What of them somebody may see: none by people they don't.
+    private func reactions(to name: String, _ circle: Social.Circle) -> [JamReaction] {
+        (stations[name]?.reactions ?? []).filter { now() - $0.at <= JamReaction.kept && $0.sent.by.map(circle.sees) == true }.map(\.sent)
+    }
+
+    /// Tells the others once somebody counts as gone, having not asked again by then: nobody says so when an app is closed.
+    private func miss(_ user: String, from host: String, after seconds: Double) {
+        Task {
+            try? await Task.sleep(for: .seconds(seconds + 0.2))
+            if let last = stations[host]?.listeners[user], now() - last >= Self.gone {
+                stations[host]?.listeners[user] = nil
+                changed(host)
+            }
+            if let last = stations[host]?.aside[user], now() - last >= Self.away {
+                stations[host]?.aside[user] = nil
+                changed(host)
+            }
+        }
+    }
+
     /// `GET /v1/social/air?after=`, by the host.
     func desk(of user: String, after: Int?) async throws -> JamDesk {
         func look() async throws -> JamDesk {
@@ -220,14 +321,15 @@ actor Air {
             guard station(user)?.state.jam != nil else { throw Refusal(.gone, "You have no jam on.") }
             if let after { stations[user]?.asks.removeAll { $0.number <= after } }
             let asks = stations[user]?.asks ?? []
-            return JamDesk(version: asks.last?.number ?? after ?? 0, asks: asks, listeners: listeners(of: user, circle))
+            return JamDesk(version: asks.last?.number ?? after ?? 0, asks: asks, listeners: listeners(of: user, circle), aside: aside(of: user, circle), reactions: reactions(to: user, circle))
         }
         var found = try await look()
-        if after != nil, found.asks.isEmpty, found.listeners == stations[user]?.told {
+        if after != nil, found.asks.isEmpty, [found.listeners, found.aside ?? []] == stations[user]?.told, found.reactions?.last?.number ?? 0 <= stations[user]?.seen ?? 0 {
             await wait(for: Self.desk(user))
             found = try await look()
         }
-        stations[user]?.told = found.listeners
+        stations[user]?.told = [found.listeners, found.aside ?? []]
+        if let last = found.reactions?.last?.number { stations[user]?.seen = last }
         return found
     }
 

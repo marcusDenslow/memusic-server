@@ -25,6 +25,8 @@ actor Catalog {
         var named: Set<String> = []
         /// Whoever is asking: what friends have lent them (`Lending`).
         var lent: String?
+        /// The owner lets everyone copy everything to their phones (`Keeping`).
+        var keepsAll = false
         /// The library alone.
         static let library = Viewer()
     }
@@ -43,10 +45,16 @@ actor Catalog {
         var came: [String: (user: String?, at: Double)] = [:]
         /// Each song's album.
         var albumOf: [String: String] = [:]
+        /// Each album's name, and each song's album by its own tag: among loose songs they aren't the same. For what's lent, the
+        /// album whoever sent it has it on.
+        var titles: [String: String] = [:]
+        var tagged: [String: String] = [:]
         var finder = LazyFinder([])
         var build: Date?
         /// What friends have lent somebody: to play when it's named, and not in their lists.
         var lent = false
+        /// Albums among somebody's streams that came out of someone else's folder.
+        var borrowed: Set<String> = []
     }
 
     /// Finds songs by title, artist and length. Made the first time one is looked for and kept as long as the lookups
@@ -54,15 +62,15 @@ actor Catalog {
     private final class LazyFinder {
         private let tracks: [CatalogTrack]
         private lazy var finder = ServerPlaylists.Finder(tracks)
-        /// What was asked for and what it was, or that it isn't here: a Friends page asks for the same songs every few seconds.
-        private var known: [ImportTrack: CatalogTrack?] = [:]
+        /// What was asked for and every copy of it here: a Friends page asks for the same songs every few seconds.
+        private var known: [ImportTrack: [CatalogTrack]] = [:]
         init(_ tracks: [CatalogTrack]) { self.tracks = tracks }
 
-        func find(_ wanted: ImportTrack) -> CatalogTrack? {
+        func all(_ wanted: ImportTrack) -> [CatalogTrack] {
             if let known = known[wanted] { return known }
             if known.count >= 50000 { known = [:] }
-            let found = finder.find(wanted)
-            known[wanted] = .some(found)
+            let found = finder.all(wanted)
+            known[wanted] = found
             return found
         }
     }
@@ -105,7 +113,9 @@ actor Catalog {
     func album(_ id: String, for viewer: Viewer = .library) async -> CatalogAlbumDetail? {
         await refresh()
         for l in [shared] + (await others(viewer)) {
-            if let album = marked(l, viewer).first(where: { $0.id == id }) { return CatalogAlbumDetail(album: album, tracks: l.tracks[id] ?? []) }
+            if let album = marked(l, viewer).first(where: { $0.id == id }) {
+                return CatalogAlbumDetail(album: album, tracks: Self.marked(l.tracks[id] ?? [], keep: album.keep))
+            }
         }
         return nil
     }
@@ -114,16 +124,41 @@ actor Catalog {
     private func marked(_ l: Lookups, _ viewer: Viewer) -> [CatalogAlbum] {
         // Both go by the top folder an album is under: worked out once for each of those, not for every album.
         var tops: [String: (removable: Bool, whose: String?)] = [:]
+        let keeps = keeps(l, viewer)
         return l.albums.map { album in
             let root = l.roots[album.id] ?? ""
             let top = tops[root] ?? (refusal(root, viewer) == nil, whose(root, viewer))
             tops[root] = top
             var album = album
             album.removable = top.removable
+            album.keep = keeps(album.id)
             if let came = l.came[album.id], let user = came.user ?? top.whose, viewer.named.contains(user) {
                 album.brought = AlbumCredit(user: user, at: came.at, you: user == viewer.own ?? viewer.owner)
             }
             return album
+        }
+    }
+
+    /// Which of these albums are this viewer's to copy to their phone (`KeepRule`): their own, and for the owner everything in
+    /// the library and the server's own music folders. Not what somebody else shares, nor what was only played out of
+    /// another's folder. Everything, when the owner lets everyone; never what's lent.
+    private func keeps(_ l: Lookups, _ viewer: Viewer) -> (String) -> Bool {
+        if l.lent { return { _ in false } }
+        if viewer.keepsAll { return { _ in true } }
+        let theirs = Set([viewer.own.map(userFolder), viewer.streams.map(streamFolder)].compactMap { $0?.standardizedFileURL.path })
+            .union(viewer.own == nil ? roots : [])
+        return { album in l.roots[album].map(theirs.contains) == true && !l.borrowed.contains(album) }
+    }
+
+    private static func marked(_ tracks: [CatalogTrack], keep: Bool?) -> [CatalogTrack] {
+        tracks.map { var t = $0; t.keep = keep; return t }
+    }
+
+    /// Every song of these, each saying whether it's this viewer's to keep.
+    private func songs(_ all: [Lookups], _ viewer: Viewer) -> [CatalogTrack] {
+        all.flatMap { l in
+            let keeps = keeps(l, viewer)
+            return l.tracks.flatMap { Self.marked($0.value, keep: keeps($0.key)) }
         }
     }
 
@@ -145,36 +180,73 @@ actor Catalog {
         var album: String
         var brought: String?
         var song: CatalogTrack?
+        /// The very copy, or one just like it (`Closeness.exact`).
+        var exact: Bool
     }
 
-    /// Songs somebody named, each as this viewer has it.
-    func found(_ names: [SongName], for viewer: Viewer) async -> [FoundSong] {
+    /// How near a copy here is to the song somebody plays. The same recording is often on two albums, with another cover and
+    /// another master: theirs first, then the title as they have it, then a lossless one, then the nearest length.
+    private struct Closeness: Comparable {
+        /// Off the same album and as long, or lent to them as that. To hear it together, it's as good as the same file.
+        let exact: Bool
+        /// Close enough in length to hear it together at all.
+        let near: Bool
+        private let marks: [Double]
+
+        init(_ song: CatalogTrack, on albums: [String], lent: Bool, to play: Social.Play) {
+            func plain(_ s: String) -> String { s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber } }
+            let theirs = play.album.map(plain) ?? "", edition = ServerPlaylists.key(play.album ?? "")
+            // Another edition of the album is nearer than another album.
+            let album: Double = theirs.isEmpty ? 0 : albums.contains { plain($0) == theirs } ? 2 : !edition.isEmpty && albums.contains { ServerPlaylists.key($0) == edition } ? 1 : 0
+            let off = play.seconds.flatMap { $0 > 0 && song.seconds > 0 ? abs($0 - song.seconds) : nil }, close = off.map { $0 <= SongName.near } ?? true
+            // Phones measure some files differently, and what's lent was sent as this.
+            exact = album == 2 ? close || lent : theirs.isEmpty && close
+            near = close || exact
+            marks = [exact ? 1 : 0, album, plain(play.title) == plain(song.title) ? 1 : 0, song.format.isLossless ? 1 : 0, -(off ?? 0)]
+        }
+
+        static func < (a: Closeness, b: Closeness) -> Bool { a.marks.lexicographicallyPrecedes(b.marks) }
+    }
+
+    /// Songs somebody named, each as this viewer has it. `together`: to hear at the same time as others, so another edit of
+    /// it isn't it, and `FoundSong.exact` says whether it's the copy that's played.
+    func found(_ names: [SongName], for viewer: Viewer, together: Bool = false) async -> [FoundSong] {
         func play(_ s: SongName) -> Social.Play { Social.Play(title: s.title, artist: s.artist, album: s.album, seconds: s.seconds, at: 0, track: s.track) }
-        let places = await places(of: Set(names.map(play)), for: viewer)
+        let places = await places(of: Set(names.map(play)), for: viewer, together: together)
         return names.map { name in
             let place = places[play(name)]
-            return FoundSong(name, track: place?.song, albumID: place?.album)
+            var song = FoundSong(name, track: place?.song, albumID: place?.album)
+            if together { song.exact = place?.exact ?? false }
+            return song
         }
     }
 
     /// Where these plays are in this viewer's own catalogue: by the song's id if it's one they can see, else the song
-    /// there that has its title, artist and length. Left out when there's none.
-    func places(of plays: Set<Social.Play>, for viewer: Viewer) async -> [Social.Play: Place] {
+    /// there that has its title, artist and length, off the album they play it from if it's on several (`Closeness`).
+    /// Left out when there's none.
+    func places(of plays: Set<Social.Play>, for viewer: Viewer, together: Bool = false) async -> [Social.Play: Place] {
         guard !plays.isEmpty else { return [:] }
         await refresh()
         let all = [shared] + (await others(viewer))
         var out: [Social.Play: Place] = [:]
         for play in plays {
-            var hit = play.track.flatMap { id in all.first { $0.albumOf[id] != nil }.map { ($0, id) } }
+            var hit = play.track.flatMap { id in all.first { $0.albumOf[id] != nil }.map { ($0, id) } }, exact = true
             if hit == nil {
                 let wanted = ImportTrack(title: play.title, artist: play.artist ?? "", album: play.album,
                                          seconds: play.seconds.flatMap { Int(exactly: $0.rounded(.down)) }, isrc: nil)
-                let found = all.compactMap { l in l.finder.find(wanted).map { (l, $0) } }
-                hit = (found.first { $0.1.format.isLossless } ?? found.first).map { ($0.0, $0.1.id) }
+                var best: Closeness?
+                for l in all {
+                    for song in l.finder.all(wanted) {
+                        let close = Closeness(song, on: [l.tagged[song.id], l.albumOf[song.id].flatMap { l.titles[$0] }].compactMap { $0 }, lent: l.lent, to: play)
+                        if close.near || !together, best.map({ $0 < close }) ?? true { (best, hit) = (close, (l, song.id)) }
+                    }
+                }
+                exact = best?.exact ?? false
             }
             guard let (l, id) = hit, let album = l.albumOf[id] else { continue }
-            out[play] = Place(track: id, album: album, brought: l.came[album] == nil ? nil : l.folders[album],
-                              song: l.tracks[album]?.first { $0.id == id })
+            var song = l.tracks[album]?.first { $0.id == id }
+            song?.keep = keeps(l, viewer)(album)
+            out[play] = Place(track: id, album: album, brought: l.came[album] == nil ? nil : l.folders[album], song: song, exact: exact)
         }
         return out
     }
@@ -187,10 +259,12 @@ actor Catalog {
         await refresh()
         var titled: [FoundSong] = [], credited: [FoundSong] = []
         for l in [shared] + (await others(viewer)) {
+            let keeps = keeps(l, viewer)
             for album in l.albums {
-                for track in l.tracks[album.id] ?? [] {
+                for var track in l.tracks[album.id] ?? [] {
                     let title = plain(track.title), all = title + " " + plain(track.artist ?? album.artist ?? "")
                     guard wanted.allSatisfy({ all.contains($0) }) else { continue }
+                    track.keep = keeps(album.id)
                     let song = FoundSong(SongName(title: track.title, artist: track.artist ?? album.artist, album: album.title, seconds: track.seconds), track: track, albumID: album.id)
                     if wanted.allSatisfy({ title.contains($0) }) { titled.append(song) } else if credited.count < limit { credited.append(song) }
                     if titled.count == limit { return titled }
@@ -235,7 +309,7 @@ actor Catalog {
             return viewer.own == nil ? nil : "That's in the library everyone on this server shares: only its owner can delete it."
         }
         if roots.contains(root) || root.isEmpty {
-            return "That's in one of the server's own music folders. meMusic doesn't delete from those: do it on the server itself."
+            return "That's in one of the server's own music folders. Homespun doesn't delete from those: do it on the server itself."
         }
         let theirs = [viewer.own.map(userFolder), viewer.streams.map(streamFolder)].compactMap { $0?.standardizedFileURL.path }
         return theirs.contains(root) ? nil : "That's music someone shares with you: only they can delete it."
@@ -362,8 +436,7 @@ actor Catalog {
     /// their own), in the playlist's order; songs it hasn't got are left out. `user` names whose playlists they are.
     func playlists(_ wanted: [ServerPlaylists.Wanted], user: String, for viewer: Viewer) async -> [CatalogAlbumDetail] {
         await refresh()
-        let all = ([shared] + (await others(viewer)).filter { !$0.lent }).flatMap { $0.tracks.values.flatMap { $0 } }
-        let finder = ServerPlaylists.Finder(all)
+        let finder = ServerPlaylists.Finder(songs([shared] + (await others(viewer)).filter { !$0.lent }, viewer))
         return wanted.compactMap { list in
             var seen: Set<String> = []
             let tracks = list.tracks.compactMap(finder.find).filter { seen.insert($0.id).inserted }
@@ -374,6 +447,7 @@ actor Catalog {
             album.playlist = true
             // Theirs: deleting it takes the list away, never its songs.
             album.removable = true
+            album.keep = tracks.contains { $0.keep == true }
             return CatalogAlbumDetail(album: album, tracks: tracks)
         }
     }
@@ -495,6 +569,17 @@ actor Catalog {
         let came = self.lent[key], noted = streams || lent ? [:] : await provenance?.entries ?? [:]
         var built = Self.lookups(await entry.index.snapshot(), roots: [key], singlesLoose: streams, filed: streams || lent ? nil : key, noted: noted)
         built.lent = lent
+        if lent {
+            for (id, file) in built.files {
+                let note = URL(fileURLWithPath: file).deletingLastPathComponent().appending(path: Lending.called)
+                if let song = (try? Data(contentsOf: note)).flatMap({ try? JSONDecoder().decode(SongName.self, from: $0) }), let album = song.album { built.tagged[id] = album }
+            }
+            for i in built.albums.indices { built.albums[i].lent = true }
+            for key in built.tracks.keys { for i in built.tracks[key]!.indices { built.tracks[key]![i].lent = true } }
+        }
+        if streams, let entries = await provenance?.entries, !entries.isEmpty {
+            built.borrowed = Set(built.folders.filter { entries[Self.resolved($0.value)] != nil }.keys)
+        }
         if streams, let shelf {
             for i in built.albums.indices {
                 let files = (built.tracks[built.albums[i].id] ?? []).compactMap { built.files[$0.id] }
@@ -531,6 +616,7 @@ actor Catalog {
                 let tid = stableID("t", t.path)
                 l.files[tid] = t.path
                 l.albumOf[tid] = id
+                l.tagged[tid] = t.album
                 return CatalogTrack(id: tid, title: t.title, artist: t.artist ?? album.artist, number: t.number, seconds: t.seconds,
                                     bytes: t.bytes, format: t.format, file: URL(fileURLWithPath: t.path).lastPathComponent)
             }
@@ -543,6 +629,7 @@ actor Catalog {
                                      format: format, hasCover: image != nil)
             entry.loose = loose
             l.albums.append(entry)
+            l.titles[id] = entry.title
             guard !loose, let filed, l.roots[id] == filed else { continue }
             if let note = noted[at] {
                 l.came[id] = (note.user, note.at)
