@@ -4,7 +4,7 @@ import Foundation
 ///
 ///     queued → downloading → verifying → finishing → ready → delivered
 ///                                ↓
-///                            rejected ──(next-best copy of the same release, up to 3 tries)──→ queued
+///                            rejected ──(next-best copy of the same release, up to 6 tries)──→ queued
 ///
 /// `failed` is for when it can't go on at all: the source refused, or every copy tried was rejected.
 public struct Job: Codable, Hashable, Identifiable, Sendable {
@@ -24,7 +24,7 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     }
 
     /// How many copies one request may try before giving up.
-    public static let maxAttempts = 3
+    public static let maxAttempts = 6
 
     public var id: String
     /// The copy being fetched now. A retry swaps in the next-best one, so this can change.

@@ -11,7 +11,7 @@ sources, check it's really lossless, and deliver only what passed.
   resolution. A "FLAC" too small for its length is marked *too small to be real* before anything is fetched.
 - **Checks every download** before the phone sees it. Fakes (an MP3 converted to FLAC leaves a cliff in the spectrum),
   CD masters passed off as hi-res, and files the iPhone can't decode are caught here. A fake is deleted and the
-  next-best copy of the same album is tried, up to three.
+  next-best copy of the same album is tried, up to six.
 - **Delivers by itself.** The meMusic app picks up whatever passed and files it into your library. Then the server
   moves its copy into `data/music/library`.
 

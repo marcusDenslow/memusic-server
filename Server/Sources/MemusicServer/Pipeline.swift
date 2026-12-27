@@ -5,7 +5,7 @@ import MeMusicCore
 ///
 ///     queued → downloading (the source's fetch) → verifying → finishing (cover) → ready → delivered
 ///                                                    │
-///                              fake / won't play ────┴──→ next-best copy (queued again), up to 3 tries
+///                              fake / won't play ────┴──→ next-best copy (queued again), up to 6 tries
 ///
 /// Getting the files is each source's job (`Source.fetch`); everything after they land is the same for every source.
 /// A loop starts queued requests a couple at a time; fetches, checks and cover lookups run as their own tasks. Every
