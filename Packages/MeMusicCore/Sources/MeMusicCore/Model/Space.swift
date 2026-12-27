@@ -173,4 +173,6 @@ public enum Held {
     public static let space = "space"
     /// The server's disk is nearly full.
     public static let disk = "disk"
+    /// Enough of the same person's is waiting for their phone already: a playlist goes on as the phone takes it.
+    public static let phone = "phone"
 }

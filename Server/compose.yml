@@ -42,6 +42,7 @@ services:
       MEMUSIC_DOWNLOADS: ${MEMUSIC_DOWNLOADS:-own}
       # Always kept free on the disk with the music: with only this many GB left, new downloads wait for room.
       MEMUSIC_SPARE_GB: ${MEMUSIC_SPARE_GB:-10}
+      MEMUSIC_AHEAD_GB: ${MEMUSIC_AHEAD_GB:-10}
       TZ: ${TZ:-UTC}
     volumes:
       - ./data/config:/config # tokens, requests

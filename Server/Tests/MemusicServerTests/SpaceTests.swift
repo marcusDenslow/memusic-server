@@ -65,6 +65,9 @@ import Testing
         let owner = try await auth.pair(code: try await auth.newCode(urls: [], user: nil, priority: nil, days: nil).code, device: "Owner's", from: nil)
         let sam = try await auth.addJoiner("Sam", priority: 0, device: "Sam's", from: "test")
         let space = Space(config: config, auth: auth, disk: { (disk.free, 1_000_000_000_000) }, now: { clock.now })
+        // Amounts are for those who keep music here.
+        await space.setFriends(true)
+        await space.want("Sam", stays: true)
         let pipeline = Pipeline(config: config, auth: auth, sources: [source], space: space)
         let searches = Searches(sources: [source])
         let importer = Importer(config: config, auth: auth, searches: searches, pipeline: pipeline)
@@ -271,6 +274,9 @@ import Testing
         let importer = Importer(config: config, auth: auth, searches: searches, pipeline: pipeline)
         let desk = SpaceDesk(space: pipeline.space, auth: auth, pipeline: pipeline, importer: importer, notifier: Notifier(auth: auth, config: config))
         let limit = shop.size * 5 / 2
+        // They keep their music here, so there's an amount to run out of.
+        await pipeline.space.setFriends(true)
+        await pipeline.space.want("Sam", stays: true)
         await pipeline.space.setEach(limit)
         await pipeline.start()
         let tracks = ["One", "Two", "Three", "Four"].map { ImportTrack(title: $0, artist: "Tester", album: nil, seconds: 4, isrc: nil) }

@@ -67,6 +67,21 @@ public actor Notifier {
                    tags: ["floppy_disk"])
     }
 
+    /// A friend would like their music to stay on the server.
+    func wantsToStay(_ user: String, called: String?, note: String?) async {
+        await send(to: nil, title: "\(called ?? user) asks to keep music on the server", message: note ?? "Answer in Homespun: Settings, Servers, Manage.", tags: ["floppy_disk"])
+    }
+
+    func stayAnswered(_ user: String, _ yes: Bool) async {
+        await send(to: user, title: yes ? "Your music stays on the server" : "Your music doesn't stay on the server",
+                   message: yes ? "What you download is kept there too from now on." : "The server's owner said no. It stays on your iPhone.", tags: ["floppy_disk"])
+    }
+
+    /// A playlist is as far ahead of the phone as it goes.
+    func phoneFull(_ user: String, _ server: String) async {
+        await send(to: user, title: "Songs are waiting for your phone", message: "Open Homespun to get them from \(server). The rest of your playlist comes after that.", tags: ["iphone"])
+    }
+
     /// The disk is nearly full, so everyone's downloads wait.
     func diskFull(_ server: String) async {
         await send(to: nil, title: "\(server)'s disk is nearly full",

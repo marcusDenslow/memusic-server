@@ -137,6 +137,9 @@ public actor Pipeline {
     }
 
     private let pacing: Pacing
+    /// Playlists that waited this long for a phone that takes nothing: its owner hears of it.
+    static let stall: TimeInterval = 15 * 60
+    private var stalled: [String: (at: Date, told: Bool)] = [:]
     /// Play-now requests have slots of their own: someone is waiting with headphones on.
     static let streams = 2
     /// A play-now copy that hasn't sent a byte after this long gives way to the next copy.
@@ -305,8 +308,33 @@ public actor Pipeline {
     /// The imports with songs waiting for room, and whose room it is.
     func heldImports() -> [String: String] {
         var out: [String: String] = [:]
-        for r in records { if r.job.state == .queued, let id = r.job.importID, let held = r.job.held { out[id] = out[id] == Held.disk ? Held.disk : held } }
+        for r in records { if r.job.state == .queued, let id = r.job.importID, let held = r.job.held { out[id] = [Held.disk, Held.space].first { $0 == held || $0 == out[id] } ?? held } }
         return out
+    }
+
+    /// What's here or coming for somebody's phone, and it hasn't got yet.
+    private func ahead(of user: String) -> Int64 {
+        records.reduce(0) { sum, r in
+            guard r.job.user == user, r.job.stream != true else { return sum }
+            switch r.job.state {
+            case .downloading, .verifying, .finishing, .ready: return sum + (r.item?.files.reduce(0) { $0 + $1.bytes } ?? r.job.candidate.bytes)
+            default: return sum
+            }
+        }
+    }
+
+    /// Whose playlists wait for their phone, and hasn't taken anything for a while: they hear of it, once.
+    private func nudge() {
+        let waiting = Set(records.filter { $0.job.state == .queued && $0.job.held == Held.phone }.compactMap(\.job.user))
+        for user in stalled.keys where !waiting.contains(user) { stalled[user] = nil }
+        for user in waiting {
+            guard let since = stalled[user] else { stalled[user] = (Date(), false); continue }
+            guard !since.told, Date().timeIntervalSince(since.at) > Self.stall else { continue }
+            stalled[user] = (since.at, true)
+            // Not waited for: downloads go on meanwhile.
+            let (notifier, server) = (notifier, config.name)
+            Task { await notifier.phoneFull(user, server) }
+        }
     }
 
     // MARK: For those who +1'd
@@ -395,6 +423,7 @@ public actor Pipeline {
         guard let i = index(id), visible(records[i], to: viewer), records[i].job.state == .ready, let item = records[i].item
         else { return false }
         let user = records[i].job.user
+        stalled[user ?? ""] = nil
         let bytes = item.files.reduce(Int64(0)) { $0 + $1.bytes }
         let auth = auth
         Task { await auth.count(user, .delivered(bytes: bytes)) }
@@ -413,6 +442,10 @@ public actor Pipeline {
             return true
         }
         let target = archiveFolder(for: item, owners: owners, user: user)
+        // A friend's dates from now, when their phone has it: what doesn't stay goes so many days after this (`Clearing`).
+        if !owners {
+            for file in Self.audioFiles(in: source) { try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path) }
+        }
         Self.move(source, into: target)
         records[i].job.state = .delivered
         records[i].item = nil
@@ -489,6 +522,7 @@ public actor Pipeline {
             let room = await space.room(for: Set(records.filter { $0.job.state == .queued }.compactMap(\.job.user)))
             startWaiting(priority, room)
         }
+        nudge()
         let full = records.contains { $0.job.held == Held.disk }
         if await space.tellAboutDisk(waiting: full) {
             log("space: the disk is nearly full, so downloads wait")
@@ -583,6 +617,7 @@ public actor Pipeline {
         var free = records.reduce(room.free) { $1.job.state == .downloading ? $0 - Int64(Double($1.job.candidate.bytes) * (1 - min(max($1.job.progress ?? 0, 0), 1))) : $0 }
         var left = room.limit
         for (user, used) in room.used { left[user, default: 0] -= used + coming(for: user) }
+        var ahead: [String: Int64] = [:]
         for w in waiting {
             if w.stream {
                 guard streams < Self.streams else { continue }
@@ -592,10 +627,15 @@ public actor Pipeline {
                 guard let i = index(w.id) else { continue }
                 let bytes = records[i].job.candidate.bytes, theirs = weight(records[i])
                 records[i].job.held = bytes >= free ? Held.disk : theirs > 0 && left[w.who.user].map { theirs > $0 } == true ? Held.space : nil
+                // A playlist goes only so far ahead of its phone. Something asked for by itself never waits for that.
+                let before = ahead[w.who.user] ?? self.ahead(of: w.who.user)
+                ahead[w.who.user] = before
+                if records[i].job.held == nil, records[i].job.importID != nil, before > 0, before + bytes > room.ahead { records[i].job.held = Held.phone }
                 guard records[i].job.held == nil else { continue }
                 guard running < (w.express ? Self.parallel + Self.express : Self.parallel), w.express || aside < Self.aside else { continue }
                 running += 1
                 free -= bytes
+                ahead[w.who.user] = before + bytes
                 left[w.who.user]? -= theirs
             }
             launchFetch(w.id)

@@ -20,6 +20,8 @@ actor Trash {
         var moves: [Move]
         /// A deleted playlist's imports.
         var records: [Importer.Record]?
+        /// Off the server to make room (`Clearing`): a phone has it.
+        var cleared: Bool?
     }
 
     static let life: TimeInterval = 7 * 86400
@@ -38,7 +40,7 @@ actor Trash {
     /// it's there already; then `folder`, if nothing playable is left in it and it isn't one of the top folders
     /// (`roots`) itself, and its parent if that's left empty. All or nothing: a move that fails puts back the ones
     /// before it. Returns the entry's id.
-    func throwAway(title: String, user: String, files: [String], keep: [String: String], folder: String?, roots: Set<String>) throws -> String {
+    func throwAway(title: String, user: String, files: [String], keep: [String: String], folder: String?, roots: Set<String>, cleared: Bool = false) throws -> String {
         let fm = FileManager.default
         let id = "t" + randomToken(10)
         let base = dir.appending(path: id)
@@ -73,7 +75,7 @@ actor Trash {
             try? fm.removeItem(at: base)
             throw error
         }
-        entries.append(Entry(id: id, user: user, title: title, created: Date().timeIntervalSince1970, moves: moves))
+        entries.append(Entry(id: id, user: user, title: title, created: Date().timeIntervalSince1970, moves: moves, cleared: cleared ? true : nil))
         store.save(entries)
         return id
     }
@@ -97,6 +99,25 @@ actor Trash {
         store.save(entries)
         log("“\(entry.title)” put back")
         return entry
+    }
+
+    /// Gone for good, now.
+    func forget(_ id: String) {
+        guard entries.contains(where: { $0.id == id }) else { return }
+        try? FileManager.default.removeItem(at: dir.appending(path: id))
+        entries.removeAll { $0.id == id }
+        store.save(entries)
+    }
+
+    /// The disk is nearly full: what's only here because it was cleared goes for good, the oldest first, until that's so many bytes.
+    /// Returns how many it was.
+    func empty(cleared need: Int64) -> Int64 {
+        var freed: Int64 = 0
+        for entry in entries.filter({ $0.cleared == true }).sorted(by: { $0.created < $1.created }) where freed < need {
+            freed += entry.moves.reduce(0) { $0 + (((try? FileManager.default.attributesOfItem(atPath: $1.to))?[.size] as? NSNumber)?.int64Value ?? 0) }
+            forget(entry.id)
+        }
+        return freed
     }
 
     /// Empties what's been in the trash a week.

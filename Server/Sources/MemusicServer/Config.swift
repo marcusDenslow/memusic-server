@@ -69,6 +69,8 @@ public struct ServerConfig: Sendable {
     public var everyoneDownloads = false
     /// MEMUSIC_SPARE_GB, in bytes (`Space`).
     public var spare: Int64 = 10_000_000_000
+    /// MEMUSIC_AHEAD_GB, in bytes: how much of somebody's playlists may wait for their phone. 0: as much as there is.
+    public var ahead: Int64 = 10_000_000_000
 
     public enum JoinMode: String, Sendable { case off, ask, open }
 
@@ -120,7 +122,8 @@ public struct ServerConfig: Sendable {
             joinPriority: env["MEMUSIC_JOIN_PRIORITY"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? -1,
             exposure: env["MEMUSIC_PUBLIC"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
             everyoneDownloads: env["MEMUSIC_DOWNLOADS"]?.trimmingCharacters(in: .whitespaces).lowercased() == "everyone",
-            spare: env["MEMUSIC_SPARE_GB"].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.flatMap { (0 ... 1_000_000).contains($0) ? Int64($0 * 1e9) : nil } ?? 10_000_000_000
+            spare: env["MEMUSIC_SPARE_GB"].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.flatMap { (0 ... 1_000_000).contains($0) ? Int64($0 * 1e9) : nil } ?? 10_000_000_000,
+            ahead: env["MEMUSIC_AHEAD_GB"].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.flatMap { (0 ... 1_000_000).contains($0) ? Int64($0 * 1e9) : nil } ?? 10_000_000_000
         )
     }
 

@@ -182,8 +182,8 @@ fi
 echo
 echo "Spotify import (optional): lets the meMusic app import Spotify playlists. Create an app at"
 echo "developer.spotify.com/dashboard (any name), add the Redirect URI  memusic://spotify-callback  and choose"
-echo "Web API, then paste its Client ID here. Spotify lets a personal app have 5 users: add each person's Spotify"
-echo "email under User Management. Leave empty to skip."
+echo "Web API, then paste its Client ID here (not the secret). Your Spotify account needs Premium. Anyone else who'll"
+echo "import: add their Spotify email under User Management, up to 5 people. Leave empty to skip."
 spotify="$(ask MEMUSIC_SPOTIFY_CLIENT_ID "Spotify Client ID" "")"
 
 echo

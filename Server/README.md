@@ -257,9 +257,23 @@ requests. Remove someone with `memusic devices --unpair "<name>" --user <user>`,
 
 ### Importing from Spotify
 
-Optional: `./setup.sh` asks for the Client ID of an app you make at developer.spotify.com/dashboard, and says how. Your
-Spotify account needs Premium, and Spotify lets such an app have five users besides you. Add each person's Spotify email
-under User Management there before they connect: anyone else can log in, but the import fails.
+Optional. Spotify only lets an app read playlists for people its maker has added, so every server has a Spotify app of its
+own, made by its owner. It's free, but your Spotify account needs Premium. To set it up:
+
+1. Log in at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and create an app. Any name and
+   description will do.
+2. As its Redirect URI, add exactly `memusic://spotify-callback`. Under the APIs you'll use, tick Web API. Save.
+3. Copy the app's Client ID. The client secret isn't needed: don't paste it anywhere.
+4. `./setup.sh`, paste the ID at "Spotify Client ID" (Enter keeps your other answers), then `docker compose up -d`.
+5. For everyone else who'll import: open the app in the dashboard, go to User Management, and add their name and the email
+   of their Spotify account. You don't have to add yourself. Spotify allows five people besides you.
+6. In the iPhone app: Get Music, Import from Spotify, Connect Spotify. Everyone signs in with their own account.
+
+What works: playlists you made or collaborate on, and Liked Songs. Spotify keeps ones you only follow, like Discover Weekly,
+off limits: copy their songs into a playlist of your own first.
+
+If somebody can log in but then reads "Spotify won't let this account in yet", their email isn't under User Management, or
+isn't the one their Spotify account uses (it's on their account page at spotify.com/account).
 
 ## The command line
 
@@ -298,13 +312,22 @@ later.
 
 ### How much space people get
 
-Two things keep the disk from filling up, and neither deletes anything:
+Your server makes room by itself:
 
+- **A friend's music leaves a week after it's on their phone**, and sits in the trash for another week. What hasn't reached their
+  phone is never touched, and neither is your own music, a song on a playlist of someone whose music stays, or one that was sent to
+  a friend who hasn't heard it. With the disk nearly full, music that's leaving anyway goes sooner, and for good.
+- **Unless you let friends keep music here**: Settings → Servers → Manage. Each of them then decides for themselves (Keep my
+  downloads on the server, off to begin with). When you don't, they can ask you, once a week at most, and you can let just that person.
+- **An amount for each person who keeps music**, if you want one: Each person can keep, right below it. Someone's own page gives them an
+  amount of their own. You never have one. When it's full, what they have stays and what doesn't fit waits.
+- **A long playlist waits for its phone**: with 10 GB of someone's import on its way or waiting for their phone (`MEMUSIC_AHEAD_GB`; 0 is
+  never), the rest comes as their phone takes it. Songs they ask for one by one never wait for that.
 - **Some room is always kept free**: 10 GB (`MEMUSIC_SPARE_GB`), or a tenth of a small disk. With only that left, new
   downloads wait for everyone, you included, until there's room. You get a notification.
-- **An amount for each person**, if you want one: Settings → Servers → Manage → Each person can keep. Nobody has a limit until you
-  set it, and you never have one. Someone's own page gives them an amount of their own. It counts what's stored for them
-  (`music/users/<name>`) and what's on its way. When it's full, what they have stays and what doesn't fit waits.
+
+A server from before this keeps everything until you've chosen in the app. Someone with an older app keeps theirs until they've updated,
+since that app can't tell them. This isn't a backup: a phone's own backups are (above), and those stay.
 
 Whoever runs out can ask you for more, and say why. You see the most it could come to (as if every song were 24-bit, 192 kHz)
 and what's likely. **Allow just this** lets through what they were waiting for, and their amount grows by what that turns out to
