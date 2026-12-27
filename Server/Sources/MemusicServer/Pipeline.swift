@@ -51,6 +51,11 @@ public actor Pipeline {
     private let sources: [String: any Source]
     private let store: JSONFile<[Record]>
     private var records: [Record]
+    static let saveEvery: TimeInterval = 3
+    /// Something changed since the last write; one is under way; the task that writes.
+    private var unwritten = false
+    private var writing = false
+    private var writer: Task<Void, Never>?
     /// Jobs with a fetch, check or cover lookup in flight, so the loop doesn't start a second one.
     private var busy: Set<String> = []
     private var fetches: [String: Task<Void, Never>] = [:]
@@ -586,7 +591,7 @@ public actor Pipeline {
         records[i].job.held = nil
         records[i].job.state = .downloading
         if !resuming { records[i].job.progress = 0 }
-        save()
+        saveSoon()
         let dir = folder(id)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // Everything the fetch says is tied to this copy: one given up on mid-fetch (a play-now request moving on from
@@ -596,9 +601,7 @@ public actor Pipeline {
         let who = Requester(user: records[i].job.user ?? "", priority: 0, background: records[i].job.importID != nil)
         fetches[id] = Task {
             do {
-                try await Requester.$current.withValue(who) {
-                    try await source.fetch(offer, into: dir) { event in await self.fetchEvent(id, attempt, event) }
-                }
+                try await source.fetch(offer, into: dir, for: who) { event in await self.fetchEvent(id, attempt, event) }
                 // Given up on just as it finished: the next copy is being lined up already.
                 guard !Task.isCancelled else { return }
                 self.fetched(id, attempt)
@@ -625,7 +628,7 @@ public actor Pipeline {
         case let .landed(name):
             if records[i].job.stream == true { landed(id, name) }
         }
-        save()
+        saveSoon()
     }
 
     private func fetchFailed(_ id: String, _ attempt: Int, _ error: Error) async {
@@ -647,7 +650,7 @@ public actor Pipeline {
         records[i].job.place = nil
         records[i].job.speed = nil
         records[i].job.eta = nil
-        save()
+        saveSoon()
         log("job \(id): fetched, checking")
         if records[i].job.stream == true { resumeStreamChecks(id) } else { launchCheck(id) }
     }
@@ -665,7 +668,7 @@ public actor Pipeline {
             + "If there's no cliff, look for the blocks an MP3, AAC or Ogg encoder rounds sound in."
             + (songCheck != nil ? " Then listen to each: is it the song its tags say? (AcoustID, by its sound.)" : ""))
         if let songCheckOff { note(i, "check", "Not checking the songs are what they say: \(songCheckOff).") }
-        save()
+        saveSoon()
         let candidate = records[i].offer.candidate, songCheck = songCheck
         Task.detached(priority: .utility) {
             var verdict: Verdict = audio.isEmpty ? .unplayable : .lossy
@@ -781,7 +784,7 @@ public actor Pipeline {
         note(i, "check", "Passed: \(verdict.label). The worst track decides for the whole album."
             + (heard.isEmpty ? "" : " \(same) of \(heard.count) \(heard.count == 1 ? "song" : "songs") heard to be what \(heard.count == 1 ? "it says" : "they say")."))
         records[i].job.state = .finishing
-        save()
+        saveSoon()
         launchFinish(id)
     }
 
@@ -887,11 +890,11 @@ public actor Pipeline {
             let label = report.grid.map { "Fake · likely \($0.codec.rawValue)" } ?? verdict.label
             log("job \(id): \(name) is \(misheard ?? label), dropping this copy")
             await next(id, because: misheard ?? label, rejected: true)
-            save()
+            saveSoon()
             return false
         }
         await offer(id, attempt: attempt, name)
-        save()
+        saveSoon()
         return true
     }
 
@@ -1065,7 +1068,7 @@ public actor Pipeline {
         records[i].job.state = .ready
         let size = ByteCountFormatter.string(fromByteCount: item.files.reduce(0) { $0 + $1.bytes }, countStyle: .file)
         note(i, "send", "Ready. The phone fetches the \(item.files.count) files (\(size)) the next time it looks, and puts them in Music/\(item.kind == .album ? fileSafe(item.title) : "Songs").")
-        save()
+        saveSoon()
         log("job \(id): ready, \(item.files.count) files")
         let job = records[i].job
         Task { await notifier.ready(job, item) }
@@ -1119,7 +1122,7 @@ public actor Pipeline {
             // Someone pressing ▶ is in the app, watching it.
             if job.stream != true { Task { await notifier.failed(job, reason: reason) } }
         }
-        save()
+        saveSoon()
     }
 
     private func sourceName(_ offer: Offer) -> String {
@@ -1151,14 +1154,50 @@ public actor Pipeline {
     private func folder(_ id: String) -> URL { config.inbox.appending(path: id) }
     private func index(_ id: String) -> Int? { records.firstIndex { $0.job.id == id } }
     private func record(_ id: String) -> Record? { index(id).map { records[$0] } }
-    private func save() { store.save(records) }
+    /// Writes every request down, now: for what somebody did, and for what nothing else would bring back.
+    private func save() {
+        store.save(records)
+        // One being written meanwhile is older than this, and lands on top of it: once more after that.
+        unwritten = writing
+    }
+
+    /// For how requests are getting on, which changes all the time: written in the background, all at once, every few
+    /// seconds. The file has every request's whole story in it, so with a thousand of them it's megabytes, and writing it at
+    /// each step of each download once took all the time the server had. A crash costs those seconds: a request picks up
+    /// from where it was.
+    private func saveSoon() {
+        unwritten = true
+        guard writer == nil else { return }
+        writer = Task {
+            while unwritten {
+                try? await Task.sleep(for: .seconds(Self.saveEvery))
+                await write()
+            }
+            writer = nil
+        }
+    }
+
+    private func write() async {
+        guard unwritten, !writing else { return }
+        unwritten = false
+        writing = true
+        let store = store, records = records
+        await Task.detached(priority: .utility) { store.save(records) }.value
+        writing = false
+    }
+
+    /// What `saveSoon` still has to write, when the server is stopping.
+    func flush() async {
+        while writing { try? await Task.sleep(for: .milliseconds(50)) }
+        if unwritten { save() }
+    }
 
     /// Finished jobs stay listed for a week, then go. Play-now songs that weren't kept go a week after their last play.
     private func prune() {
         let cutoff = Date().timeIntervalSince1970 - 7 * 86400
         let before = records.count
         records.removeAll { ($0.finished ?? .infinity) < cutoff }
-        if records.count != before { save() }
+        if records.count != before { saveSoon() }
         let shelf = shelf, root = streamRoot
         Task { await shelf.sweep(streamRoot: root) }
     }

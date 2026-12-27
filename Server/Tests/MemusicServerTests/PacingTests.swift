@@ -7,7 +7,7 @@ import Testing
 /// Twelve such songs out of 223 once took 71% of the time everybody's downloads had.
 @Suite struct PacingTests {
     /// What a copy does is in its name: "wait…" never sends anything, "crawl…" sends a little and stops, "move…" has begun
-    /// and keeps coming.
+    /// and keeps coming, "done…" is in at once.
     actor Sharers: Source {
         nonisolated let id = "sharers"
         nonisolated let name = "Sharers"
@@ -26,6 +26,11 @@ import Testing
         func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
             let id = offer.candidate.id
             asked.append(id)
+            if id.hasPrefix("done") {
+                await report(.progress(fraction: 1, speed: nil, eta: nil, place: nil))
+                try Data("not music".utf8).write(to: directory.appending(path: "song.flac"))
+                return
+            }
             if id.hasPrefix("crawl") { await report(.progress(fraction: 0.05, speed: 10, eta: nil, place: nil)) }
             if id.hasPrefix("move") {
                 for n in 1 ... 600 where !over {
@@ -103,6 +108,42 @@ import Testing
             try await Self.until(10) { await source.letGo.count == 4 }
             #expect(await Set(source.letGo) == ["crawl1", "crawl2", "crawl3", "crawl4"])
         }
+    }
+
+    @Test func copiesThatComeInAreChecked() async throws {
+        try await Self.run((1 ... 8).map { ["done\($0)"] }, pacing: .init()) { pipeline, _ in
+            try await Self.until(15) { await pipeline.jobs(for: nil).allSatisfy { $0.state == .rejected } }
+            let jobs = await pipeline.jobs(for: nil)
+            #expect(jobs.count == 8 && jobs.allSatisfy { $0.state == .rejected }, "\(jobs.map { ($0.state, $0.reason, $0.checks?.count) })")
+        }
+    }
+
+    /// Every step of every download used to write the whole list, which kept a server with a thousand requests from answering.
+    @Test func progressIsWrittenDownNowAndThen() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "pacing-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.path, "MEMUSIC_SPARE_GB": "0"])
+        try config.prepare()
+        let auth = try Auth(config: config), source = Sharers(), file = config.data.appending(path: "jobs.json")
+        let pipeline = Pipeline(config: config, auth: auth, sources: [source])
+        let written = { try JSONDecoder().decode([Pipeline.Record].self, from: Data(contentsOf: file)).first?.job }
+        _ = await pipeline.add(try Self.offer("move1"), alternates: [], playlist: nil, user: await auth.owner)
+        // What somebody asked for is there at once.
+        #expect(try written()?.state == .queued)
+        await pipeline.start()
+        var writes = Set<Date>()
+        let deadline = Date.now.addingTimeInterval(7)
+        while Date.now < deadline {
+            if let at = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date { writes.insert(at) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // It reported some 70 times by now.
+        #expect(writes.count <= 5)
+        #expect(try written()?.state == .downloading)
+        await pipeline.flush()
+        #expect(try (written()?.progress ?? 0) > 0.07)
+        await source.stop()
+        try await Task.sleep(for: .milliseconds(200))
     }
 
     @Test func whatCountsAsCrawling() {

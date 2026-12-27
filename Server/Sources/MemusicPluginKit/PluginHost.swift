@@ -181,9 +181,7 @@ actor PluginSessions<S: Source> {
         let directory = URL(fileURLWithPath: request.directory)
         fetches[id]?.task = Task {
             do {
-                try await Requester.$current.withValue(request.requester) {
-                    try await source.fetch(offer, into: directory) { event in await self.append(id, event) }
-                }
+                try await source.fetch(offer, into: directory, for: request.requester) { event in await self.append(id, event) }
                 self.end(id, failure: nil)
             } catch is CancellationError {
                 self.end(id, failure: "Stopped")

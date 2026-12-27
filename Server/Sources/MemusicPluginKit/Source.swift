@@ -38,6 +38,16 @@ public protocol Source: Sendable {
     func cancel(_ offer: Offer) async
 }
 
+extension Source {
+    /// `fetch`, with `who` it's for as `Requester.current`. Not to be written out inside an actor: built for release on
+    /// Linux (Swift 6.4), the actor's code after a `withValue` around a fetch went on outside the actor, and the server
+    /// crashed at the first download that came in.
+    public func fetch(_ offer: Offer, into directory: URL, for who: Requester?,
+                      report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
+        try await Requester.$current.withValue(who) { try await fetch(offer, into: directory, report: report) }
+    }
+}
+
 public struct SourceResults: Sendable {
     public var offers: [Offer]
     /// How many answered (places that replied), for "N answered".

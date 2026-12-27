@@ -75,7 +75,11 @@ public enum MemusicServer {
         let app = Application(router: router, configuration: .init(address: .hostname("0.0.0.0", port: config.port),
                                                                     serverName: "memusic"))
         log("meMusic Server \(version) “\(config.name)” on port \(config.port), data in \(config.data.path), music in \(config.music.path)")
-        try await app.runService()
+        do { try await app.runService() } catch {
+            await pipeline.flush()
+            throw error
+        }
+        await pipeline.flush()
     }
 
     /// Someone's name in a path, as it was before it was made fit for one.
