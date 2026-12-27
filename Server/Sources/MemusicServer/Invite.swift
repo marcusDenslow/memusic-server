@@ -50,19 +50,22 @@ enum InvitePage {
             <p>meMusic opens and connects to \(name) by itself. Then tap the arrow next to the heart on Home to get music.</p>
             <p>This invite works once. Don't pass it on.</p>
           </div>
-          <p class="bad" id="bad" hidden>This invite link is incomplete. Ask for a new one.</p>
+          <p class="bad" id="bad" hidden>This page opened without the whole invite. Go back to the message and tap the link itself, not its preview.</p>
           <p>Nothing happens when you tap the button? \(get(config)), then open this page again.</p>
           <p>This server is free software: <a href="\(escape(config.sourceURL))">get its source code</a>.</p>
         </main>
         <script>
           const urls = \(urls.replacingOccurrences(of: "<", with: "\\u003c"));
-          const code = location.hash.slice(1);
-          if (/^[a-z0-9]{16,64}$/.test(code) && urls.length) {
-            document.getElementById("open").href = "memusic://pair?" + urls.map(u => "url=" + encodeURIComponent(u)).join("&") + "&code=" + code;
-            document.getElementById("ok").hidden = false;
-          } else {
-            document.getElementById("bad").hidden = false;
+          // Again whenever the part after the # changes: a link tapped while this page is already open doesn't load it anew.
+          function show() {
+            const code = location.hash.slice(1);
+            const ok = /^[a-z0-9]{16,64}$/.test(code) && urls.length > 0;
+            if (ok) document.getElementById("open").href = "memusic://pair?" + urls.map(u => "url=" + encodeURIComponent(u)).join("&") + "&code=" + code;
+            document.getElementById("ok").hidden = !ok;
+            document.getElementById("bad").hidden = ok;
           }
+          addEventListener("hashchange", show);
+          show();
         </script>
         </body>
         </html>
