@@ -920,6 +920,10 @@ public actor Pipeline {
     /// This copy didn't work out. Try the next-best one, or give up with the reason.
     private func next(_ id: String, because reason: String, rejected: Bool) async {
         guard let r = record(id) else { return }
+        // Busy until the next copy is lined up. The source can take a while to let go of this one, and the loop would take the
+        // request for one a restart left behind: fetch the same copy again, and leave it busy, holding a slot, for good.
+        busy.insert(id)
+        defer { busy.remove(id) }
         if !rejected { await sources[r.offer.candidate.source]?.cancel(r.offer) }
         if r.job.stream == true {
             // The tracks already offered from this copy go with it; the phone keeps the ones it has.
