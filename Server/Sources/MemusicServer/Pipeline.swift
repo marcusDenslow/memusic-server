@@ -41,6 +41,8 @@ public actor Pipeline {
         var of: String?
         /// The request this was made for: somebody wanted the same, as one of their own (`Social.Taker.own`).
         var after: String?
+        /// The owner let it through, whatever room its user has left (`Space`).
+        var allowed: Bool?
     }
 
     private let config: ServerConfig
@@ -69,6 +71,8 @@ public actor Pipeline {
     /// Who got each album, written down as it's filed: for "brought here by" in the catalogue.
     nonisolated let provenance: Provenance
     private let keeping: Keeping
+    nonisolated let space: Space
+    private let name: String
     /// Whether each song is the song it says, by its sound (AcoustID). nil when it's off; `songCheckOff` says why.
     private let songCheck: SongCheck?
     private let songCheckOff: String?
@@ -84,6 +88,12 @@ public actor Pipeline {
     static let streamPatience: TimeInterval = 45
 
     public init(config: ServerConfig, auth: Auth, sources: [any Source]) {
+        self.init(config: config, auth: auth, sources: sources, space: Space(config: config, auth: auth))
+    }
+
+    init(config: ServerConfig, auth: Auth, sources: [any Source], space: Space) {
+        self.space = space
+        name = config.name
         self.config = config
         self.auth = auth
         notifier = Notifier(auth: auth, config: config)
@@ -134,7 +144,7 @@ public actor Pipeline {
     // MARK: API
 
     func add(_ offer: Offer, alternates: [Offer], playlist: String?, importID: String? = nil, user: String,
-             stream: Bool = false, keep: Bool = true, replaces: String? = nil) -> Job {
+             stream: Bool = false, keep: Bool = true, replaces: String? = nil, allowed: Bool = false) -> Job {
         var job = Job(id: "j" + randomToken(10), candidate: offer.candidate, playlist: stream ? nil : playlist)
         job.importID = importID
         job.replaces = stream ? nil : replaces
@@ -142,7 +152,7 @@ public actor Pipeline {
         if stream { job.stream = true }
         let auth = auth
         Task { await auth.count(user, .request) }
-        records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil))
+        records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil, allowed: allowed ? true : nil))
         let i = records.count - 1
         let others = alternates.count
         note(i, "ask", (stream ? "Asked to play \(offer.candidate.title) now, " : "Requested \(offer.candidate.title) ")
@@ -193,6 +203,52 @@ public actor Pipeline {
         save()
         log("job \(id): cancelled")
         return true
+    }
+
+    // MARK: Room
+
+    /// What a request takes of its user's room (`Space`) once it's here. Nothing when the server won't keep it, or its owner
+    /// let it through.
+    private func weight(_ r: Record) -> Int64 {
+        guard r.allowed != true, r.of == nil, r.keep != false, sources[r.offer.candidate.source]?.archivesDeliveries ?? true else { return 0 }
+        return r.job.candidate.bytes
+    }
+
+    /// What's on its way to somebody and will be kept for them.
+    func coming(for user: String) -> Int64 {
+        records.reduce(0) { sum, r in
+            guard r.job.user == user else { return sum }
+            switch r.job.state {
+            case .downloading, .verifying, .finishing, .ready: return sum + weight(r)
+            default: return sum
+            }
+        }
+    }
+
+    /// Somebody's requests that haven't started, and need room.
+    func queued(for user: String) -> [SpaceDesk.Waiting] {
+        records.filter { $0.job.user == user && $0.job.state == .queued && weight($0) > 0 }.map { r in
+            let c = r.job.candidate
+            return .init(job: r.job.id, importID: r.job.importID, title: c.title, need: SpaceNeed(songs: max(1, c.kind == .song ? 1 : c.files), likely: c.bytes, most: c.bytes),
+                         held: r.job.held == Held.space)
+        }
+    }
+
+    /// The owner let these through, and whatever these imports have asked for.
+    func allow(_ jobs: Set<String>, imports: Set<String>) {
+        for i in records.indices where jobs.contains(records[i].job.id) || records[i].job.importID.map(imports.contains) == true {
+            guard records[i].job.state == .queued else { continue }
+            records[i].allowed = true
+            records[i].job.held = nil
+        }
+        save()
+    }
+
+    /// The imports with songs waiting for room, and whose room it is.
+    func heldImports() -> [String: String] {
+        var out: [String: String] = [:]
+        for r in records { if r.job.state == .queued, let id = r.job.importID, let held = r.job.held { out[id] = out[id] == Held.disk ? Held.disk : held } }
+        return out
     }
 
     // MARK: For those who +1'd
@@ -303,6 +359,8 @@ public actor Pipeline {
         records[i].finished = Date().timeIntervalSince1970
         note(i, "done", "The phone has all \(item.files.count) files. The server's copy moved to \(owners ? "library" : "users/\(fileSafe(user ?? "unknown"))")/\(target.lastPathComponent).")
         save()
+        let allowed = records[i].allowed == true
+        if !owners, let user { await space.filed(bytes, for: user, allowed: allowed) }
         if item.kind == .album, let user { await provenance.filed(target, by: user) }
         filed()
         log("job \(id): delivered, archived to \(target.lastPathComponent)")
@@ -367,7 +425,13 @@ public actor Pipeline {
         for r in records where r.job.state == .downloading && !busy.contains(r.job.id) { launchFetch(r.job.id) }
         if records.contains(where: { $0.job.state == .queued }) {
             let priority = await auth.priorities()
-            startWaiting(priority)
+            let room = await space.room(for: Set(records.filter { $0.job.state == .queued }.compactMap(\.job.user)))
+            startWaiting(priority, room)
+        }
+        let full = records.contains { $0.job.held == Held.disk }
+        if await space.tellAboutDisk(waiting: full) {
+            log("space: the disk is nearly full, so downloads wait")
+            Task { await notifier.diskFull(name) }
         }
         // Checks and covers that aren't running (after a restart, say).
         for r in records where !busy.contains(r.job.id) {
@@ -397,7 +461,7 @@ public actor Pipeline {
     }
 
     /// Start what's waiting, in turn order, while there are slots.
-    private func startWaiting(_ priority: [String: Int]) {
+    private func startWaiting(_ priority: [String: Int], _ room: Space.Room) {
         let top = priority.values.max() ?? 0
         struct Waiting { let id: String; let stream: Bool; let express: Bool; let who: Requester; let last: Date; let created: Double }
         let waiting = records.filter { $0.job.state == .queued }.map { r -> Waiting in
@@ -414,13 +478,24 @@ public actor Pipeline {
         let fetching = records.filter { $0.job.state == .downloading && busy.contains($0.job.id) }
         var streams = fetching.filter { $0.job.stream == true }.count
         var running = fetching.count - streams
+        // What's on its way has its room already.
+        var free = records.reduce(room.free) { $1.job.state == .downloading ? $0 - Int64(Double($1.job.candidate.bytes) * (1 - min(max($1.job.progress ?? 0, 0), 1))) : $0 }
+        var left = room.limit
+        for (user, used) in room.used { left[user, default: 0] -= used + coming(for: user) }
         for w in waiting {
             if w.stream {
                 guard streams < Self.streams else { continue }
                 streams += 1
             } else {
+                // Each on its own: a song may still fit where an album doesn't.
+                guard let i = index(w.id) else { continue }
+                let bytes = records[i].job.candidate.bytes, theirs = weight(records[i])
+                records[i].job.held = bytes >= free ? Held.disk : theirs > 0 && left[w.who.user].map { theirs > $0 } == true ? Held.space : nil
+                guard records[i].job.held == nil else { continue }
                 guard running < (w.express ? Self.parallel + Self.express : Self.parallel) else { continue }
                 running += 1
+                free -= bytes
+                left[w.who.user]? -= theirs
             }
             launchFetch(w.id)
         }
@@ -437,6 +512,7 @@ public actor Pipeline {
         busy.insert(id)
         fetchStarted[id] = .now
         let resuming = records[i].job.state == .downloading
+        records[i].job.held = nil
         records[i].job.state = .downloading
         if !resuming { records[i].job.progress = 0 }
         save()
@@ -815,6 +891,9 @@ public actor Pipeline {
                 : "Played from search. The originals stay where they were.")
         save()
         if kept {
+            if let user = r.job.user, !(await auth.isOwner(user)) {
+                await space.filed(item.files.reduce(0) { $0 + $1.bytes }, for: user, allowed: r.allowed == true)
+            }
             if item.kind == .album, let user = r.job.user { await provenance.filed(target, by: user) }
             filed()
         } else if !archives, !(await auth.isOwner(r.job.user)) {

@@ -29,6 +29,8 @@ import Foundation
 ///     MEMUSIC_JOIN_PRIORITY the priority people who joined get: -1 (the owner has 10, invited people 0)
 ///     MEMUSIC_DOWNLOADS     everyone = whoever is on the server may copy all of it to their phone; own (default) = only what
 ///                           they got themselves, in apps that keep to that. The owner's phone can change it
+///     MEMUSIC_SPARE_GB      always kept free on the disk with the music (Space): with only that left, new downloads wait for
+///                           room. 10 (default), and never more than a tenth of a small disk
 ///     MEMUSIC_PUBLIC        how the internet reaches it, setup.sh's answer: 1 = it doesn't (only the Wi-Fi and
 ///                           Tailscale), 2 Cloudflare Tunnel, 3 Caddy, 4 Tailscale Funnel, 5 another reverse proxy
 public struct ServerConfig: Sendable {
@@ -65,6 +67,8 @@ public struct ServerConfig: Sendable {
     public var exposure: String?
     /// MEMUSIC_DOWNLOADS=everyone (`Keeping`).
     public var everyoneDownloads = false
+    /// MEMUSIC_SPARE_GB, in bytes (`Space`).
+    public var spare: Int64 = 10_000_000_000
 
     public enum JoinMode: String, Sendable { case off, ask, open }
 
@@ -115,7 +119,8 @@ public struct ServerConfig: Sendable {
             join: env["MEMUSIC_JOIN"].flatMap { JoinMode(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) } ?? .off,
             joinPriority: env["MEMUSIC_JOIN_PRIORITY"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? -1,
             exposure: env["MEMUSIC_PUBLIC"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
-            everyoneDownloads: env["MEMUSIC_DOWNLOADS"]?.trimmingCharacters(in: .whitespaces).lowercased() == "everyone"
+            everyoneDownloads: env["MEMUSIC_DOWNLOADS"]?.trimmingCharacters(in: .whitespaces).lowercased() == "everyone",
+            spare: env["MEMUSIC_SPARE_GB"].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.flatMap { (0 ... 1_000_000).contains($0) ? Int64($0 * 1e9) : nil } ?? 10_000_000_000
         )
     }
 

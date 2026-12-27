@@ -454,6 +454,8 @@ public struct ImportStatus: Codable, Sendable, Identifiable {
     public var retrySearched: Int?
     /// Whose it is: only in the owner's list of everyone's (`GET /v1/owner/imports`).
     public var user: String?
+    /// Songs of it wait for room: whose (`Held`). nil: none do.
+    public var held: String?
 
     public struct Song: Codable, Sendable, Hashable {
         public var title: String

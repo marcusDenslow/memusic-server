@@ -19,6 +19,8 @@ public actor Importer {
         var created: Double?
         /// None of its songs out of the owner's folder (`KeepRule`).
         var own: Bool?
+        /// The server's owner let all of it through, whatever room its user has (`Space`).
+        var allowed: Bool?
     }
 
     private let auth: Auth
@@ -89,20 +91,24 @@ public actor Importer {
     }
 
     /// Imports, newest first, without the song lists.
-    func list(for viewer: String?) -> [ImportStatus] {
-        records.filter { visible($0, to: viewer) }.map { var s = $0.status; s.songs = nil; return s }.reversed()
+    func list(for viewer: String?) async -> [ImportStatus] {
+        let held = await pipeline.heldImports()
+        return records.filter { visible($0, to: viewer) }.map { var s = $0.status; s.songs = nil; s.held = held[s.id]; return s }.reversed()
     }
 
     /// Everyone's, for the owner's server page: each with whose it is. `owner` for imports from before users.
-    func everyone(owner: String) -> [ImportStatus] {
-        records.map { var s = $0.status; s.songs = nil; s.user = $0.user ?? owner; return s }.reversed()
+    func everyone(owner: String) async -> [ImportStatus] {
+        let held = await pipeline.heldImports()
+        return records.map { var s = $0.status; s.songs = nil; s.user = $0.user ?? owner; s.held = held[s.id]; return s }.reversed()
     }
 
     /// One import with every song's state. Imports saved before songs were tracked get theirs worked out, and a song
     /// marked "waiting" that this pass has already been past was found the first time (an older retry got that wrong).
-    func detail(_ id: String, for viewer: String?) -> ImportStatus? {
+    func detail(_ id: String, for viewer: String?) async -> ImportStatus? {
+        let held = await pipeline.heldImports()
         guard let r = records.first(where: { $0.status.id == id && visible($0, to: viewer) }) else { return nil }
         var s = r.status
+        s.held = held[id]
         s.songs = Self.songs(r)
         for n in s.songs!.indices where s.songs![n].state == "waiting" && !Self.unprocessed(r, n) {
             s.songs![n].state = "requested"
@@ -136,7 +142,12 @@ public actor Importer {
         guard !running else { return }
         running = true
         Task {
-            while let i = await nextTurn() {
+            while records.contains(where: { !$0.status.done }) {
+                // Those left wait for room: no use asking for songs that can't come yet.
+                guard let i = await nextTurn() else {
+                    try? await Task.sleep(for: .seconds(2))
+                    continue
+                }
                 let r = records[i]
                 let owner = await auth.owner
                 let user = r.user ?? owner
@@ -152,7 +163,8 @@ public actor Importer {
                 var requested: Job?
                 if let found {
                     let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: r.status.playlist,
-                                                 importID: r.status.id, user: user)
+                                                 importID: r.status.id, user: user,
+                                                 allowed: records.first { $0.status.id == r.status.id }?.allowed == true)
                     requested = job
                 }
                 // Indexes move when an import is removed, so find it again after every suspension.
@@ -189,8 +201,8 @@ public actor Importer {
     private func nextTurn() async -> Int? {
         guard records.contains(where: { !$0.status.done }) else { return nil }
         let priority = await auth.priorities()
-        let owner = await auth.owner
-        let open = records.indices.filter { !records[$0].status.done }
+        let owner = await auth.owner, held = await pipeline.heldImports()
+        let open = records.indices.filter { !records[$0].status.done && held[records[$0].status.id] == nil }
         return open.min { a, b in
             let ua = records[a].user ?? owner, ub = records[b].user ?? owner
             let ra = Requester(user: ua, priority: priority[ua] ?? Int.min / 2, background: true)
@@ -296,6 +308,26 @@ public actor Importer {
         store.save(records)
         return true
     }
+
+    // MARK: Room (`Space`)
+
+    /// What somebody's playlists still have to look for, and what that would take. Not what the owner has let through.
+    func left(for user: String) -> [SpaceDesk.Waiting] {
+        records.filter { $0.user == user && !$0.status.done && $0.allowed != true }.compactMap { r in
+            let tracks = r.retry.map { $0.filter { $0 < r.tracks.count }.map { r.tracks[$0] } } ?? Array(r.tracks.dropFirst(r.status.searched))
+            guard !tracks.isEmpty else { return nil }
+            let seconds = Double(tracks.reduce(0) { $0 + min(max($1.seconds ?? SpaceEstimate.song, 0), 86400) })
+            return .init(importID: r.status.id, title: r.status.playlist,
+                         need: SpaceNeed(songs: tracks.count, likely: SpaceEstimate.bytes(seconds: seconds, r.quality), most: SpaceEstimate.bytes(seconds: seconds, .highest)))
+        }
+    }
+
+    func allow(_ ids: Set<String>) {
+        for i in records.indices where ids.contains(records[i].status.id) { records[i].allowed = true }
+        store.save(records)
+    }
+
+    func playlist(_ id: String) -> String? { records.first { $0.status.id == id }?.status.playlist }
 
     /// Everyone with an import: whose playlists there are.
     func users() -> Set<String> { Set(records.compactMap(\.user)) }

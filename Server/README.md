@@ -294,6 +294,21 @@ They live in `data/music/backups/<user>/` and take about as much room as that us
 what each user has; a phone can delete its backups from the app. Files no backup uses any more are removed a day
 later.
 
+### How much space people get
+
+Two things keep the disk from filling up, and neither deletes anything:
+
+- **Some room is always kept free**: 10 GB (`MEMUSIC_SPARE_GB`), or a tenth of a small disk. With only that left, new
+  downloads wait for everyone, you included, until there's room. You get a notification.
+- **An amount for each person**, if you want one: Settings → Servers → Manage → Each person can keep. Nobody has a limit until you
+  set it, and you never have one. Someone's own page gives them an amount of their own. It counts what's stored for them
+  (`music/users/<name>`) and what's on its way. When it's full, what they have stays and what doesn't fit waits.
+
+Whoever runs out can ask you for more, and say why. You see the most it could come to (as if every song were 24-bit, 192 kHz)
+and what's likely. **Allow just this** lets through what they were waiting for, and their amount grows by what that turns out to
+be. **Configure** gives them an amount you pick. After a **Deny** they can ask again a day later. Deleted music stops counting at
+once, but sits in the trash for a week before the disk gets its room back.
+
 ## Notifications
 
 The server can tell people when a request is ready or couldn't be found, through [ntfy](https://ntfy.sh) (a free,
@@ -461,6 +476,10 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 | GET | `/v1/owner/imports` | the owner only: everyone's playlist imports, with whose each is |
 | GET / PUT | `/v1/owner/join` | the owner only: `{ mode }` off, ask or open, kept on the server over `MEMUSIC_JOIN` |
 | GET / PUT | `/v1/owner/retention` | the owner only: `{ days }`, or null to keep music for good; `GET ?days=N` says what N would delete now |
+| GET / PUT | `/v1/owner/space` | the owner only: the disk and what everyone uses; `{ bytes }` each person may keep, null for no limit |
+| PUT | `/v1/owner/users/{name}/space` | the owner only: `{ bytes }` for one person, null for no limit, or `{ usual: true }` for what everyone gets |
+| GET | `/v1/owner/space/asks` | the owner only: who asks for more, for what, and what it could come to |
+| POST | `/v1/owner/space/asks/{id}/allow`, `…/deny` | the owner only: let what they asked for through, or don't |
 | GET / PUT | `/v1/owner/downloads` | the owner only: `{ everyone }`, whether everyone may keep everything, over `MEMUSIC_DOWNLOADS` |
 | POST | `/v1/catalog/find` | `[{ title, artist, album, seconds }]` → the same songs as the server has them now, in that order (feature `keeps`) |
 | POST | `/v1/searches` | `{ query }` → results so far, with an `id` |
@@ -484,5 +503,7 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 | POST | `/v1/social/listens` | `{ state, title, artist?, album?, seconds?, at, track? }`, `state` being `playing` (at the start, and every minute while it plays), `stopped` or `played`; 204 whether it's kept or dropped |
 | PUT / DELETE | `/v1/social/pick` | `{ album, note? }`: the caller's pick, or take it down; 403 for someone who isn't in |
 | PUT / DELETE | `/v1/social/requests/{id}/vote` | +1 someone else's request, or take it back; 403 for someone who isn't in |
+| GET | `/v1/me/space` | what the caller uses, their limit, and what waits for room (feature `space`) |
+| POST | `/v1/me/space/ask` | `{ note? }`: ask the owner for more |
 | GET / PUT | `/v1/me/notify` | `{ ntfy }`: the caller's ntfy topic, or null |
 | POST | `/v1/me/notify/test` | send a test notification there |

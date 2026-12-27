@@ -49,6 +49,30 @@ public actor Notifier {
         await send(to: nil, title: "\(report.about) was reported", message: "Open the app to see why, and what you can do.", tags: ["triangular_flag_on_post"])
     }
 
+    /// Somebody's downloads wait for more space than they have: to the owner, who answers in the app. What they wrote stays
+    /// between the two of them: it isn't sent through ntfy.
+    func wantsSpace(_ ask: SpaceAsk) async {
+        let songs = ask.need.songs == 1 ? "1 song" : "\(ask.need.songs) songs"
+        await send(to: nil, title: "\(ask.name) asks for more space",
+                   message: "\(ask.what)\(ask.others > 0 ? " and \(ask.others) more" : ""): \(songs), at most about \(SpaceEstimate.about(ask.need.most)). Open Homespun to answer.",
+                   tags: ["floppy_disk"])
+    }
+
+    func gotSpace(_ user: String) async {
+        await send(to: user, title: "You have more space", message: "Your downloads go on by themselves.", tags: ["white_check_mark"])
+    }
+
+    func noSpace(_ user: String) async {
+        await send(to: user, title: "No more space for now", message: "The server's owner said no. Deleting music you don't need makes room too.",
+                   tags: ["floppy_disk"])
+    }
+
+    /// The disk is nearly full, so everyone's downloads wait.
+    func diskFull(_ server: String) async {
+        await send(to: nil, title: "\(server)'s disk is nearly full",
+                   message: "New downloads wait until there's room. Nothing is deleted.", tags: ["warning"])
+    }
+
     /// `POST /v1/me/notify/test`.
     func test(user: String?) async throws {
         guard let url = await topic(for: user) else { throw NotifyError.noTopic }

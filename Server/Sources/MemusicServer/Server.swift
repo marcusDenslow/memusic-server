@@ -24,7 +24,10 @@ public enum MemusicServer {
         let trash = Trash(config: config)
         let joins = Joins(config: config, auth: auth)
         let social = Social(config: config, auth: auth)
-        await auth.whenRemoved { await social.forget($0) }
+        await auth.whenRemoved { name in
+            await social.forget(name)
+            await pipeline.space.forget(name)
+        }
         await pipeline.whenReady { await social.getting($0) }
         let making = Making(config: config, social: social, catalog: catalog, settling: AirState.heartbeat * 2)
         await making.follow(social)
@@ -90,6 +93,7 @@ public enum MemusicServer {
         let making = making ?? Making(config: config, social: social, catalog: catalog)
         let together = making.together, air = making.air, taste = making.taste
         let notifier = Notifier(auth: auth, config: config)
+        let desk = SpaceDesk(space: pipeline.space, auth: auth, pipeline: pipeline, importer: importer, notifier: notifier)
 
         /// Who's asking, for a route behind the token check: `viewer` filters what they see (nil = the server's
         /// command line, which sees everyone's), `user` is who new work is for.
@@ -133,6 +137,10 @@ public enum MemusicServer {
             if let name = try await who(request).viewer, !(await auth.isOwner(name)) { throw HTTPError(.forbidden, message: message) }
         }
 
+        @Sendable func checked(_ change: SpaceChange) throws {
+            if let bytes = change.bytes, !(0 ... 1_000_000_000_000_000).contains(bytes) { throw HTTPError(.badRequest, message: "Pick an amount up to 1,000 TB.") }
+        }
+
         // Open: enough to check an address before pairing, and pairing itself.
         router.get("v1/info") { request, context -> ServerInfo in
             // Without a token, only enough to tell the address is right: which sources it has is for paired callers.
@@ -153,7 +161,7 @@ public enum MemusicServer {
             info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
-            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave"] + (await joins.mode == .off ? [] : ["join"])
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -320,6 +328,40 @@ public enum MemusicServer {
             try await ownerOnly(request, "Only the server's owner can change who may download what.")
             return social.keeping.set(try await request.decode(as: DownloadSetting.self, context: context))
         }
+        // How much of the disk each person may have (`Space`), and those asking for more.
+        owner.get("space") { request, _ -> SpaceOverview in
+            try await ownerOnly(request, "Only the server's owner can see everyone's space.")
+            return await desk.overview()
+        }
+        owner.put("space") { request, context -> SpaceOverview in
+            try await ownerOnly(request, "Only the server's owner can change how much space people have.")
+            let body = try await request.decode(as: SpaceChange.self, context: context)
+            try checked(body)
+            await pipeline.space.setEach(body.bytes)
+            return await desk.overview()
+        }
+        owner.put("users/:name/space") { request, context -> SpaceOverview in
+            try await ownerOnly(request, "Only the server's owner can change how much space people have.")
+            let body = try await request.decode(as: SpaceChange.self, context: context), name = try name(context)
+            try checked(body)
+            guard await auth.names.contains(name), !(await auth.isOwner(name)) else { throw HTTPError(.notFound, message: "Nobody else here is called that.") }
+            await desk.set(name, body)
+            return await desk.overview()
+        }
+        owner.get("space/asks") { request, _ -> [SpaceAsk] in
+            try await ownerOnly(request, "Only the server's owner can see who asks for space.")
+            return await desk.asks()
+        }
+        owner.post("space/asks/:id/allow") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can give people space.")
+            guard await desk.allow(try context.parameters.require("id")) else { throw HTTPError(.notFound, message: "That's been answered, or isn't needed any more.") }
+            return .noContent
+        }
+        owner.post("space/asks/:id/deny") { request, context -> HTTPResponse.Status in
+            try await ownerOnly(request, "Only the server's owner can answer that.")
+            guard await desk.deny(try context.parameters.require("id")) else { throw HTTPError(.notFound, message: "That's been answered, or isn't needed any more.") }
+            return .noContent
+        }
         owner.get("join") { request, _ -> JoinSetting in
             try await ownerOnly(request, "Only the server's owner can see how people join.")
             return await joins.setting()
@@ -367,8 +409,14 @@ public enum MemusicServer {
                 }
                 throw HTTPError(.notFound, message: "That result has expired. Search again.")
             }
+            // Somebody is waiting to hear it: a full disk says so at once, and without room of their own it plays but isn't kept.
+            var keep = body.keep ?? true
+            if body.stream == true {
+                if await pipeline.space.low { throw Refusal(.full, "The server's disk is nearly full, so it can't get anything new to play.") }
+                if keep { keep = await desk.fits(found.offer.candidate.bytes, for: user) }
+            }
             let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: user,
-                                         stream: body.stream == true, keep: body.keep ?? true)
+                                         stream: body.stream == true, keep: keep)
             if job.stream != true { await social.carry(to: job, from: await pipeline.jobs(for: job.user)) }
             return job
         }
@@ -428,6 +476,12 @@ public enum MemusicServer {
         }
         api.delete("jobs/:id") { request, context -> HTTPResponse.Status in
             await pipeline.cancel(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
+        }
+        // How much of the server is yours, what waits for more of it, and asking for that.
+        api.get("me/space") { request, _ -> SpaceStatus in await desk.status(try await who(request).user) }
+        api.post("me/space/ask") { request, context -> SpaceStatus in
+            let body = try await request.decode(as: SpaceRequest.self, context: context)
+            return try await desk.ask(try await who(request).user, note: body.note)
         }
         // Leaving for good, from one's own phone (Settings → Servers → Leave and delete me). Off the server like someone its
         // owner takes off, and everything kept about them goes too: what they shared, their backups, playlists and requests.
@@ -1007,6 +1061,9 @@ extension JoinSetting: @retroactive ResponseEncodable {}
 extension DownloadSetting: @retroactive ResponseEncodable {}
 extension RetentionSetting: @retroactive ResponseEncodable {}
 extension JoinPending: @retroactive ResponseEncodable {}
+extension SpaceStatus: @retroactive ResponseEncodable {}
+extension SpaceOverview: @retroactive ResponseEncodable {}
+extension SpaceAsk: @retroactive ResponseEncodable {}
 
 /// Each request's context: Hummingbird's own, and the address the connection came from (for joining, `JoinGate`).
 public struct MemusicRequestContext: RequestContext, RemoteAddressRequestContext {

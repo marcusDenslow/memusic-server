@@ -79,7 +79,8 @@ import Testing
     static func world(jobs: [Pipeline.Record] = [], files: (World) throws -> Void = { _ in }) async throws -> World {
         let root = FileManager.default.temporaryDirectory.appending(path: "social-\(UUID().uuidString)")
         let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.appending(path: "data").path, "MEMUSIC_MUSIC": root.appending(path: "music").path,
-                                                   "MEMUSIC_LIBRARY_PATHS": root.appending(path: "mounted").path, "MEMUSIC_NAME": "Test"])
+                                                   "MEMUSIC_LIBRARY_PATHS": root.appending(path: "mounted").path, "MEMUSIC_NAME": "Test",
+                                                   "MEMUSIC_SPARE_GB": "0"])
         try config.prepare()
         JSONFile(url: config.data.appending(path: "jobs.json")).save(jobs)
         let auth = try Auth(config: config)

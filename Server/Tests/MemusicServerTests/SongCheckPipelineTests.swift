@@ -66,7 +66,7 @@ import Testing
         let file = peer.appending(path: "01 - Paranoid Android.wav")
         try PlayNowTests.noise(file, seed: 7)
         let config = ServerConfig.fromEnvironment([
-            "MEMUSIC_DATA": root.appending(path: "data").path,
+            "MEMUSIC_DATA": root.appending(path: "data").path, "MEMUSIC_SPARE_GB": "0",
             "MEMUSIC_ACOUSTID_APP": "test-app", "MEMUSIC_ACOUSTID_KEY": "test-user", "MEMUSIC_ACOUSTID_URL": url.absoluteString,
         ])
         #expect(SongCheck.unavailable(config) == nil)

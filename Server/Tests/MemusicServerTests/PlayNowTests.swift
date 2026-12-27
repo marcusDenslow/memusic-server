@@ -70,7 +70,7 @@ import Testing
             try Self.noise(url, seed: UInt64(n))
             return url
         }
-        let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.appending(path: "data").path])
+        let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.appending(path: "data").path, "MEMUSIC_SPARE_GB": "0"])
         try config.prepare()
         let auth = try Auth(config: config)
         let source = SlowSource(files: files)

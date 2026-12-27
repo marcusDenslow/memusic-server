@@ -35,7 +35,7 @@ import Testing
     @Test func aFailedCopyGivesItsPlaceToTheNext() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "retry-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.path])
+        let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.path, "MEMUSIC_SPARE_GB": "0"])
         try config.prepare()
         let auth = try Auth(config: config), source = SlowToLetGo()
         let pipeline = Pipeline(config: config, auth: auth, sources: [source])

@@ -68,6 +68,9 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     /// Whose request this came with: someone else asked for it, and you gave it a +1. nil for your own.
     public var from: String?
 
+    /// It can't start yet, for want of room: whose (`Held`). nil: it isn't waiting for that.
+    public var held: String?
+
     // The details, only from `GET /v1/jobs/{id}` (the list leaves them out to stay small).
     /// What happened, oldest first.
     public var steps: [Step]?
