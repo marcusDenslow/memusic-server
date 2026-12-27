@@ -48,6 +48,8 @@ public actor Pipeline {
         var lower: [Offer]?
         /// The best fake so far, kept in case nothing better comes. Only when lower quality is accepted.
         var aside: Aside?
+        /// The device that asked for it, which is the one that gets it (`Auth.device`). nil: any of theirs.
+        var device: String?
     }
 
     /// A copy that isn't lossless though its files say so, but good, playable and the right song. Its files are in
@@ -203,7 +205,7 @@ public actor Pipeline {
     // MARK: API
 
     func add(_ offer: Offer, alternates: [Offer], playlist: String?, importID: String? = nil, user: String,
-             stream: Bool = false, keep: Bool = true, replaces: String? = nil, allowed: Bool = false, lower: [Offer]? = nil) -> Job {
+             stream: Bool = false, keep: Bool = true, replaces: String? = nil, allowed: Bool = false, lower: [Offer]? = nil, device: String? = nil) -> Job {
         var job = Job(id: "j" + randomToken(10), candidate: offer.candidate, playlist: stream ? nil : playlist)
         job.importID = importID
         job.replaces = stream ? nil : replaces
@@ -212,7 +214,7 @@ public actor Pipeline {
         let auth = auth
         Task { await auth.count(user, .request) }
         records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil, allowed: allowed ? true : nil,
-                              lower: stream ? nil : lower))
+                              lower: stream ? nil : lower, device: device))
         let i = records.count - 1
         let others = alternates.count
         note(i, "ask", (stream ? "Asked to play \(offer.candidate.title) now, " : "Requested \(offer.candidate.title) ")
@@ -234,6 +236,29 @@ public actor Pipeline {
 
     /// One job with everything: steps, files, checks.
     public func job(_ id: String, for viewer: String?) -> Job? { record(id).flatMap { visible($0, to: viewer) ? $0.job : nil } }
+
+    /// The same, as one of the person's devices sees them: what goes to another of theirs says so.
+    func told(_ jobs: [Job], viewer: String, device: String) async -> [Job] {
+        let others = await auth.pile(for: viewer, device: device).others
+        return jobs.map { job in
+            var job = job
+            if let asked = record(job.id)?.device, asked != device, others.contains(asked) { job.mine = false }
+            return job
+        }
+    }
+
+    /// What's ready for one of a person's devices: what it asked for, and what no other of theirs is waiting for. `mine` says
+    /// which it asked for itself, or that there's no other device to have it: a Mac takes only those, so what came before
+    /// this was kept track of still goes to the phone.
+    func inbox(for viewer: String, device: String) async -> [InboxItem] {
+        let pile = await auth.pile(for: viewer, device: device)
+        return records.compactMap { r in
+            guard r.job.state == .ready, visible(r, to: viewer), var item = r.item else { return nil }
+            if let asked = r.device, asked != device, pile.others.contains(asked) { return nil }
+            item.mine = r.device == device || pile.alone
+            return item
+        }
+    }
 
     public func inbox(for viewer: String?) -> [InboxItem] {
         records.compactMap { $0.job.state == .ready && visible($0, to: viewer) ? $0.item : nil }
@@ -312,10 +337,10 @@ public actor Pipeline {
         return out
     }
 
-    /// What's here or coming for somebody's phone, and it hasn't got yet.
-    private func ahead(of user: String) -> Int64 {
+    /// What's here or coming for one of somebody's devices, and it hasn't got yet.
+    private func ahead(of user: String, on device: String?) -> Int64 {
         records.reduce(0) { sum, r in
-            guard r.job.user == user, r.job.stream != true else { return sum }
+            guard r.job.user == user, r.device == device, r.job.stream != true else { return sum }
             switch r.job.state {
             case .downloading, .verifying, .finishing, .ready: return sum + (r.item?.files.reduce(0) { $0 + $1.bytes } ?? r.job.candidate.bytes)
             default: return sum
@@ -617,7 +642,7 @@ public actor Pipeline {
         var free = records.reduce(room.free) { $1.job.state == .downloading ? $0 - Int64(Double($1.job.candidate.bytes) * (1 - min(max($1.job.progress ?? 0, 0), 1))) : $0 }
         var left = room.limit
         for (user, used) in room.used { left[user, default: 0] -= used + coming(for: user) }
-        var ahead: [String: Int64] = [:]
+        var ahead: [[String]: Int64] = [:]
         for w in waiting {
             if w.stream {
                 guard streams < Self.streams else { continue }
@@ -628,14 +653,14 @@ public actor Pipeline {
                 let bytes = records[i].job.candidate.bytes, theirs = weight(records[i])
                 records[i].job.held = bytes >= free ? Held.disk : theirs > 0 && left[w.who.user].map { theirs > $0 } == true ? Held.space : nil
                 // A playlist goes only so far ahead of its phone. Something asked for by itself never waits for that.
-                let before = ahead[w.who.user] ?? self.ahead(of: w.who.user)
-                ahead[w.who.user] = before
+                let pile = [w.who.user, records[i].device ?? ""], before = ahead[pile] ?? self.ahead(of: w.who.user, on: records[i].device)
+                ahead[pile] = before
                 if records[i].job.held == nil, records[i].job.importID != nil, before > 0, before + bytes > room.ahead { records[i].job.held = Held.phone }
                 guard records[i].job.held == nil else { continue }
                 guard running < (w.express ? Self.parallel + Self.express : Self.parallel), w.express || aside < Self.aside else { continue }
                 running += 1
                 free -= bytes
-                ahead[w.who.user] = before + bytes
+                ahead[pile] = before + bytes
                 left[w.who.user]? -= theirs
             }
             launchFetch(w.id)

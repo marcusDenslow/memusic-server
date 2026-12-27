@@ -179,7 +179,7 @@ public enum MemusicServer {
             info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
-            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space", "lower", "stay"] + (await joins.mode == .off ? [] : ["join"])
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space", "lower", "stay", "devices", "own"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -258,6 +258,10 @@ public enum MemusicServer {
             if await auth.isOwner(user) { throw HTTPError(.badRequest, message: "That's your own name. Pick theirs.") }
             let days = body.days ?? 7
             return invite(try await auth.newCode(urls: config.urls, user: user, priority: nil, days: days), days: days)
+        }
+        // Another device of the caller's own: anybody's phone may ask, and it can only ever add to who's asking.
+        api.post("devices/code") { request, _ -> PairCode in
+            try await auth.ownCode(for: request.bearer, urls: config.urls)
         }
         // People on the Wi-Fi asking to join: the owner lets them in or doesn't (`memusic joins`).
         api.get("joins") { request, _ -> [JoinPending] in
@@ -461,17 +465,21 @@ public enum MemusicServer {
                 if keep { keep = await desk.fits(found.offer.candidate.bytes, for: user) }
             }
             let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: user,
-                                         stream: body.stream == true, keep: keep, lower: body.lower == true ? found.lower : nil)
+                                         stream: body.stream == true, keep: keep, lower: body.lower == true ? found.lower : nil, device: await auth.device(request.bearer))
             if job.stream != true { await social.carry(to: job, from: await pipeline.jobs(for: job.user)) }
             return job
         }
-        api.get("jobs") { request, _ -> [Job] in await social.counted(await pipeline.jobs(for: try await who(request).viewer)) }
+        api.get("jobs") { request, _ -> [Job] in
+            let viewer = try await who(request).viewer, jobs = await social.counted(await pipeline.jobs(for: viewer))
+            guard let viewer, let device = await auth.device(request.bearer) else { return jobs }
+            return await pipeline.told(jobs, viewer: viewer, device: device)
+        }
         // Upgrades to lossless: albums the phone has only lossy, found and requested one at a time.
         api.post("upgrades") { request, context -> [UpgradeStatus] in
             let body = try await request.decode(as: UpgradeRequest.self, context: context)
             guard !body.albums.isEmpty else { throw HTTPError(.badRequest, message: "Pick at least one album.") }
             let user = try await who(request).user
-            return await upgrader.add(body, user: user, own: await notTheOwners(request, user))
+            return await upgrader.add(body, user: user, own: await notTheOwners(request, user), device: await auth.device(request.bearer))
         }
         api.get("upgrades") { request, _ -> [UpgradeStatus] in await upgrader.list(for: try await who(request).viewer) }
         // ?key=: the phone's album id, which has slashes in it.
@@ -492,7 +500,7 @@ public enum MemusicServer {
             let body = try await request.decode(as: ImportRequest.self, context: context)
             guard !body.tracks.isEmpty else { throw HTTPError(.badRequest, message: "That playlist is empty.") }
             let user = try await who(request).user
-            return await importer.add(body, user: user, own: await notTheOwners(request, user))
+            return await importer.add(body, user: user, own: await notTheOwners(request, user), device: await auth.device(request.bearer))
         }
         api.get("imports") { request, _ -> [ImportStatus] in await importer.list(for: try await who(request).viewer) }
         api.post("imports/:id/retry") { request, context -> ImportStatus in
@@ -514,10 +522,13 @@ public enum MemusicServer {
             return status
         }
         api.get("jobs/:id") { request, context -> Job in
-            guard let job = await pipeline.job(try context.parameters.require("id"), for: try await who(request).viewer) else {
+            let viewer = try await who(request).viewer
+            guard let job = await pipeline.job(try context.parameters.require("id"), for: viewer) else {
                 throw HTTPError(.notFound, message: "No such request.")
             }
-            return await social.counted([job])[0]
+            let counted = await social.counted([job])
+            guard let viewer, let device = await auth.device(request.bearer) else { return counted[0] }
+            return await pipeline.told(counted, viewer: viewer, device: device)[0]
         }
         api.delete("jobs/:id") { request, context -> HTTPResponse.Status in
             await pipeline.cancel(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
@@ -557,7 +568,12 @@ public enum MemusicServer {
             log("\(name) left, and what was kept about them is deleted")
             return .noContent
         }
-        api.get("inbox") { request, _ -> [InboxItem] in await pipeline.inbox(for: try await who(request).viewer) }
+        // Each of a person's devices gets what it asked for (`Pipeline.inbox(for:device:)`).
+        api.get("inbox") { request, _ -> [InboxItem] in
+            let viewer = try await who(request).viewer
+            guard let viewer, let device = await auth.device(request.bearer) else { return await pipeline.inbox(for: viewer) }
+            return await pipeline.inbox(for: viewer, device: device)
+        }
         api.post("inbox/:id/delivered") { request, context -> HTTPResponse.Status in
             await pipeline.delivered(try context.parameters.require("id"), for: try await who(request).viewer) ? .noContent : .notFound
         }

@@ -58,6 +58,8 @@ public actor Auth {
     struct PendingCode: Codable {
         var expires: Double
         var user: String
+        /// The device that asked for it (`ownCode`): unpaired since, its code is no good either.
+        var by: String?
     }
 
     private var codes: [String: PendingCode] = [:] {
@@ -119,6 +121,33 @@ public actor Auth {
             devicesFile.save(devices)
         }
         return .user(devices[i].user ?? owner)
+    }
+
+    /// Which of somebody's devices this is, to keep with what it asks for: made from its token, which stays out of other files.
+    func device(_ token: String?) -> String? {
+        guard let token else { return nil }
+        return devices.first { $0.token == token }.map(Self.id)
+    }
+
+    private static func id(_ device: Device) -> String {
+        var hasher = SHA256Hasher()
+        hasher.update(Data(device.token.utf8))
+        return String(hasher.finish().prefix(16))
+    }
+
+    /// Quiet for this long, a device doesn't hold on to its music: another of the same person's may have it.
+    static let quiet: TimeInterval = 3 * 86400
+
+    /// Who gets what's ready, seen from one of a person's devices: what the `others` asked for is kept for them, and with
+    /// `alone` everything is this one's. Another counts for as long as it's heard from: not once it's been quiet for days, or
+    /// a device of the same name was paired after its last word (the app deleted and installed again).
+    func pile(for user: String, device: String, now: Double = Date().timeIntervalSince1970) -> (others: Set<String>, alone: Bool) {
+        let rest = devices.filter { ($0.user ?? owner) == user && Self.id($0) != device }
+        let heard = rest.filter { one in
+            let last = one.lastSeen ?? one.paired
+            return now - last < Self.quiet && !devices.contains { ($0.user ?? owner) == user && $0.name == one.name && $0.paired > last }
+        }
+        return (Set(heard.map(Self.id)), rest.isEmpty)
     }
 
     // MARK: Users
@@ -261,6 +290,22 @@ public actor Auth {
         return PairCode(code: code, expires: now + life, urls: urls)
     }
 
+    /// For another device of the same person's, asked for by one they have: always for the one asking, never for somebody
+    /// else and never a new user. It only travels in a link or a QR code, so it's as long as an invite's, and gone in ten
+    /// minutes. One at a time for each device: a new one replaces the last.
+    func ownCode(for token: String?, urls: [String]) throws -> PairCode {
+        guard let asking = devices.first(where: { $0.token == token }) else {
+            throw HTTPError(.forbidden, message: "Only a paired device can add another.")
+        }
+        let device = Self.id(asking), user = asking.user ?? owner
+        let now = Date().timeIntervalSince1970
+        codes = codes.filter { $0.value.expires > now && $0.value.by != device }
+        let code = randomToken(24)
+        codes[code] = PendingCode(expires: now + 600, user: user, by: device)
+        log("code for another device of \(user)'s, 10 minutes")
+        return PairCode(code: code, expires: now + 600, urls: urls)
+    }
+
     /// Six digits are only safe if guessing is slow: after five wrong codes in a minute, everyone with a short code waits.
     /// An invite's long code can't be guessed, so it never waits and a wrong one isn't counted: otherwise anyone who can
     /// reach the server could keep every invite from working, with five wrong codes a minute.
@@ -273,7 +318,7 @@ public actor Auth {
         if let reviewCode, code == reviewCode {
             // A demo server's reviewers: their own user, never the owner.
             user = (try? addUser("review", priority: nil))?.name ?? "review"
-        } else if let entry = codes[code], entry.expires > now {
+        } else if let entry = codes[code], entry.expires > now, entry.by == nil || devices.contains(where: { Self.id($0) == entry.by }) {
             user = entry.user
             codes[code] = nil
         } else {

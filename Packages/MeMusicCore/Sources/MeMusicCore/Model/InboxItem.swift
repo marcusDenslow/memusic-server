@@ -31,6 +31,9 @@ public struct InboxItem: Codable, Hashable, Identifiable, Sendable {
     /// An upgrade to lossless: the phone's id for what it replaces (`Job.replaces`). The phone moves playlists, likes
     /// and history over to the new files and lets the old ones go.
     public var replaces: String?
+    /// The device looking asked for it itself, or is its person's only one. A Mac takes only these. nil from a server that
+    /// doesn't keep track (without "devices" in `ServerInfo.features`).
+    public var mine: Bool?
 
     public init(id: String, kind: Candidate.Kind, title: String, artist: String?, verdict: Verdict, format: String?,
                 files: [File], playlist: String? = nil) {

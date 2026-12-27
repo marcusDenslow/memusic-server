@@ -23,6 +23,8 @@ public actor Importer {
         var allowed: Bool?
         /// `ImportRequest.lower`.
         var lower: Bool?
+        /// Which device asked (`Pipeline.Record.device`).
+        var device: String?
     }
 
     private let auth: Auth
@@ -61,12 +63,12 @@ public actor Importer {
 
     private func visible(_ r: Record, to viewer: String?) -> Bool { viewer == nil || r.user == viewer }
 
-    func add(_ request: ImportRequest, user: String, own: Bool = false) -> ImportStatus {
+    func add(_ request: ImportRequest, user: String, own: Bool = false, device: String? = nil) -> ImportStatus {
         var status = ImportStatus(id: "i" + randomToken(10), playlist: request.playlist, total: request.tracks.count,
                                   searched: 0, requested: 0, notFound: [], done: request.tracks.isEmpty)
         status.songs = request.tracks.map { ImportStatus.Song(title: $0.title, artist: $0.artist, state: "waiting") }
         records.append(Record(status: status, quality: request.quality, tracks: request.tracks, user: user,
-                              created: Date().timeIntervalSince1970, own: own ? true : nil, lower: request.lower))
+                              created: Date().timeIntervalSince1970, own: own ? true : nil, lower: request.lower, device: device))
         store.save(records)
         log("import “\(request.playlist)” for \(user): \(request.tracks.count) songs, \(request.quality.rawValue)\(request.lower == true ? ", lower quality if need be" : "")")
         work()
@@ -167,7 +169,7 @@ public actor Importer {
                     let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: r.status.playlist,
                                                  importID: r.status.id, user: user,
                                                  allowed: records.first { $0.status.id == r.status.id }?.allowed == true,
-                                                 lower: r.lower == true ? found.lower : nil)
+                                                 lower: r.lower == true ? found.lower : nil, device: r.device)
                     requested = job
                 }
                 // Indexes move when an import is removed, so find it again after every suspension.

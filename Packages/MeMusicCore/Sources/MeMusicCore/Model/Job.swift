@@ -74,6 +74,9 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     /// It can't start yet, for want of room: whose (`Held`). nil: it isn't waiting for that.
     public var held: String?
 
+    /// `false`: another of your devices asked for it, and gets it (`InboxItem.mine`). nil otherwise, or from an older server.
+    public var mine: Bool?
+
     // The details, only from `GET /v1/jobs/{id}` (the list leaves them out to stay small).
     /// What happened, oldest first.
     public var steps: [Step]?

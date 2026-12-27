@@ -17,6 +17,7 @@ public struct ServerInfo: Codable, Sendable {
     /// result as it arrives, `JobRequest.stream`), "remove" (delete from it, `CatalogRemoveRequest`), "invite"
     /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums), "lower"
     /// (`JobRequest.lower`, `ImportRequest.lower`, and upgrades of single songs),
+    /// "devices" (what's ready goes to the device that asked for it, `InboxItem.mine`),
     /// "social" (`/v1/social`: friends, picks and +1s).
     public var features: [String]?
     /// The caller is the server's owner: may invite people from the phone.

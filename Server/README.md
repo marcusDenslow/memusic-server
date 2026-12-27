@@ -500,6 +500,7 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 |---|---|---|
 | GET | `/v1/info` | name and version; with a token, each source's state, features, and whether you're the owner; without one, from the Wi-Fi, `join` (`ask` or `open`) when joining is on |
 | POST | `/v1/pair` | `{ code, device }` → `{ token, name }` |
+| POST | `/v1/devices/code` | any paired device: a code (10 minutes, once) to pair another device of the same person |
 | POST | `/v1/invites` | the owner only: `{ user, days }` → the invite (`invite` is the link to send) |
 | POST | `/v1/join` | no token, from the Wi-Fi only: `{ user, device }` → `{ status: "joined", token, name, urls }` or `{ status: "waiting", id, secret }` |
 | GET | `/v1/join/{id}?secret=…&wait=25` | waits up to `wait` seconds for an answer: `waiting`, `approved` (with `token`, once), `denied` or `expired` |

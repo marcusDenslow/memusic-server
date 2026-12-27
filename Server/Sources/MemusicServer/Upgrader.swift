@@ -15,6 +15,8 @@ public actor Upgrader {
         var user: String
         /// Not out of the owner's folder (`KeepRule`).
         var own: Bool?
+        /// Which device asked (`Pipeline.Record.device`).
+        var device: String?
     }
 
     private let auth: Auth
@@ -38,13 +40,13 @@ public actor Upgrader {
     public func start() { work() }
 
     /// Adds albums to look for. One already looked for (by its key) starts over, so "try again" is the same call.
-    func add(_ request: UpgradeRequest, user: String, own: Bool = false) -> [UpgradeStatus] {
+    func add(_ request: UpgradeRequest, user: String, own: Bool = false, device: String? = nil) -> [UpgradeStatus] {
         let now = Date().timeIntervalSince1970
         for album in request.albums {
             records.removeAll { $0.user == user && $0.status.key == album.key }
             let status = UpgradeStatus(key: album.key, title: album.title, artist: album.artist, format: album.format,
                                        state: "waiting", created: now)
-            records.append(Record(status: status, wanted: album, quality: request.quality, user: user, own: own ? true : nil))
+            records.append(Record(status: status, wanted: album, quality: request.quality, user: user, own: own ? true : nil, device: device))
         }
         store.save(records)
         log("upgrade for \(user): \(request.albums.count) \(request.albums.count == 1 ? "album" : "albums") to find lossless (\(request.quality.rawValue))")
@@ -86,7 +88,7 @@ public actor Upgrader {
                 guard records.contains(where: { $0.status.key == r.status.key && $0.user == r.user }) else { continue }
                 if let found {
                     let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: nil, user: r.user,
-                                                 replaces: r.wanted.key)
+                                                 replaces: r.wanted.key, device: r.device)
                     let c = found.offer.candidate
                     set(r.status.key, user: r.user) {
                         $0.state = "requested"
