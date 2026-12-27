@@ -58,6 +58,9 @@ public actor Pipeline {
     private var writer: Task<Void, Never>?
     /// Jobs with a fetch, check or cover lookup in flight, so the loop doesn't start a second one.
     private var busy: Set<String> = []
+    /// Songs checked at once: each keeps a core busy for seconds, and with eight coming in at a time that was all of them,
+    /// so the server was slow to answer. Play now doesn't wait here: somebody is listening.
+    private let checkers = AtOnce(max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
     private var fetches: [String: Task<Void, Never>] = [:]
     private var loop: Task<Void, Never>?
     /// When each user's last fetch started, so users of the same priority take turns.
@@ -670,13 +673,15 @@ public actor Pipeline {
             + (songCheck != nil ? " Then listen to each: is it the song its tags say? (AcoustID, by its sound.)" : ""))
         if let songCheckOff { note(i, "check", "Not checking the songs are what they say: \(songCheckOff).") }
         saveSoon()
-        let candidate = records[i].offer.candidate, songCheck = songCheck
+        let candidate = records[i].offer.candidate, songCheck = songCheck, checkers = checkers
         Task.detached(priority: .utility) {
             var verdict: Verdict = audio.isEmpty ? .unplayable : .lossy
             for (n, file) in audio.enumerated() {
+                await checkers.enter()
                 await self.trackStarted(id, n)
                 let lossless = Self.isLossless(file)
                 let report = await Verifier.inspect(file, lossless: lossless)
+                await checkers.leave()
                 let track = Self.verdict(report.result, lossless: lossless)
                 await self.trackChecked(id, n, track, report)
                 if track.severity > verdict.severity { verdict = track }
