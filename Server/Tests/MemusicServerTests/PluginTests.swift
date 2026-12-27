@@ -46,6 +46,7 @@ import Testing
 
         func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
             let payload = try offer.decode([String: String].self)
+            lastRequester = Requester.current
             await report(.note(stage: "ask", text: "Fetching from \(payload["where"] ?? "?")"))
             if offer.candidate.title.contains("broken") { throw FetchFailure("That copy is gone") }
             if offer.candidate.title.contains("slow") { try await Task.sleep(for: .seconds(30)) }
@@ -104,9 +105,14 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appending(path: "plugin-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try await Self.withPlugin(FakeSource()) { remote in
+        let source = FakeSource()
+        try await Self.withPlugin(source) { remote in
             let events = Events()
-            try await remote.fetch(try FakeSource.offer("a1", "ok"), into: dir) { await events.add($0) }
+            try await Requester.$current.withValue(Requester(user: "ola", priority: 0, background: true)) {
+                try await remote.fetch(try FakeSource.offer("a1", "ok"), into: dir) { await events.add($0) }
+            }
+            // It knows an import's songs from what somebody asked for themselves.
+            #expect(await source.lastRequester?.background == true)
             let landed = await events.all.compactMap { if case let .landed(name) = $0 { name } else { nil } }
             #expect(landed == ["01.flac", "02.flac"])
             let notes = await events.all.compactMap { if case let .note(_, text) = $0 { text } else { nil } }

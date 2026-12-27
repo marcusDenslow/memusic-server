@@ -96,10 +96,13 @@ public enum PluginAPI {
         public var offer: Offer
         /// An empty folder on the server's disk, which the plugin can see at the same path.
         public var directory: String
+        /// Who it's for (`Requester.current` during the fetch). Nil from a server that doesn't say.
+        public var requester: Requester?
 
-        public init(offer: Offer, directory: String) {
+        public init(offer: Offer, directory: String, requester: Requester? = nil) {
             self.offer = offer
             self.directory = directory
+            self.requester = requester
         }
     }
 

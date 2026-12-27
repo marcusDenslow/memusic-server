@@ -90,7 +90,7 @@ public final class RemoteSource: Source, @unchecked Sendable {
     }
 
     public func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
-        let request = PluginAPI.FetchRequest(offer: offer, directory: directory.path)
+        let request = PluginAPI.FetchRequest(offer: offer, directory: directory.path, requester: Requester.current)
         var fetch: PluginAPI.Started?
         var lastHeard = Date()
         let following = Following()

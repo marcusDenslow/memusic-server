@@ -63,6 +63,10 @@ public actor Pipeline {
     private var wanting: (@Sendable (Job) async -> [Social.Taker])?
     /// When each running fetch started (or picked up after a restart).
     private var fetchStarted: [String: Date] = [:]
+    /// How far each running fetch was at the start of the stretch its speed is being measured over, and whether it crawled
+    /// through the last one.
+    private var paces: [String: Pace] = [:]
+    struct Pace { var since: Date; var fraction: Double; var crawls = false }
     /// Play-now requests: tracks that have landed and wait for their check, one checker per request.
     private var streamQueue: [String: [String]] = [:]
     private var streamCheckers: Set<String> = []
@@ -78,10 +82,37 @@ public actor Pipeline {
     private let songCheckOff: String?
     private var streamRoot: URL { config.music.appending(path: "stream") }
 
-    /// How many requests fetch at once…
-    static let parallel = 2
+    /// How many requests fetch at once. One that's only waiting for its source to start, or that crawls, doesn't count:
+    /// most copies are in within seconds, and the few that aren't used to hold up everybody else's.
+    static let parallel = 4
     /// …plus this many more, only for the top-priority user's own requests (not imports).
     static let express = 1
+    /// How many may wait or crawl on the side.
+    static let aside = 12
+    /// When a copy counts as waiting, or as crawling, and when it gives way to the next one.
+    struct Pacing: Sendable {
+        /// It counts as being fetched this long before it has sent anything; after that it's waiting.
+        var settling: TimeInterval = 20
+        /// No byte after this long: the next copy gets a go. Nearly every copy that comes at all has started by then. The
+        /// last one left waits for as long as its source lets it.
+        var patience: TimeInterval = 150
+        /// Speed is measured over stretches this long.
+        var window: TimeInterval = 90
+        /// Bytes a second. Under this it crawls, and gives way too, unless it's halfway or nearly in.
+        var crawl = 75_000.0
+
+        /// Slow, and with more than two minutes to go at this rate.
+        func crawls(from: Double, to: Double, of bytes: Int64, in seconds: TimeInterval) -> Bool {
+            let rate = Self.rate(from: from, to: to, of: bytes, in: seconds)
+            return rate < crawl && (1 - to) * Double(bytes) > rate * 120
+        }
+
+        static func rate(from: Double, to: Double, of bytes: Int64, in seconds: TimeInterval) -> Double {
+            max(0, to - from) * Double(bytes) / max(seconds, 0.001)
+        }
+    }
+
+    private let pacing: Pacing
     /// Play-now requests have slots of their own: someone is waiting with headphones on.
     static let streams = 2
     /// A play-now copy that hasn't sent a byte after this long gives way to the next copy.
@@ -91,8 +122,9 @@ public actor Pipeline {
         self.init(config: config, auth: auth, sources: sources, space: Space(config: config, auth: auth))
     }
 
-    init(config: ServerConfig, auth: Auth, sources: [any Source], space: Space) {
+    init(config: ServerConfig, auth: Auth, sources: [any Source], space: Space, pacing: Pacing = Pacing()) {
         self.space = space
+        self.pacing = pacing
         name = config.name
         self.config = config
         self.auth = auth
@@ -420,7 +452,8 @@ public actor Pipeline {
 
     private func tick() async {
         prune()
-        await giveUpOnQueues()
+        giveUpOnQueues()
+        giveUpOnCrawlers()
         // After a restart, pick fetches back up.
         for r in records where r.job.state == .downloading && !busy.contains(r.job.id) { launchFetch(r.job.id) }
         if records.contains(where: { $0.job.state == .queued }) {
@@ -443,21 +476,57 @@ public actor Pipeline {
         }
     }
 
-    /// Play-now requests whose copy hasn't sent a byte in `streamPatience`: someone is waiting to hear it, so the next
-    /// copy gets a go. With no other copy left it keeps waiting, which beats giving up.
-    private func giveUpOnQueues() async {
+    /// Requests whose copy hasn't sent a byte in `Pacing.patience` (`streamPatience` for play-now, where someone is waiting to
+    /// hear it): the next copy gets a go. With no other copy left it keeps waiting, which beats giving up.
+    private func giveUpOnQueues() {
         let now = Date()
-        let stuck = records.filter { r in
-            r.job.stream == true && r.job.state == .downloading && (r.job.progress ?? 0) == 0 && !r.alternates.isEmpty
-                && fetchStarted[r.job.id].map { now.timeIntervalSince($0) > Self.streamPatience } == true
-        }.map(\.job.id)
-        for id in stuck {
-            fetches[id]?.cancel()
-            fetches[id] = nil
-            busy.remove(id)
-            fetchStarted[id] = nil
-            await next(id, because: "Nothing arrived after \(Int(Self.streamPatience)) s (waiting in line at the source, most likely)", rejected: false)
+        for r in records where r.job.state == .downloading && (r.job.progress ?? 0) == 0 && hasAnother(r) {
+            let patience = r.job.stream == true ? Self.streamPatience : pacing.patience
+            guard let started = fetchStarted[r.job.id], now.timeIntervalSince(started) > patience else { continue }
+            giveUp(r.job.id, because: "Nothing arrived after \(Int(patience)) s (waiting in line at the source, most likely)")
         }
+    }
+
+    /// Measures every fetch that has begun, a stretch at a time, and moves on from the copies that crawl. Play-now requests
+    /// are left alone: what has come of one may be playing.
+    private func giveUpOnCrawlers() {
+        let now = Date()
+        for r in records where r.job.state == .downloading && r.job.stream != true && fetchStarted[r.job.id] != nil {
+            let id = r.job.id, fraction = r.job.progress ?? 0
+            guard fraction > 0 else { continue }
+            guard let pace = paces[id] else {
+                paces[id] = Pace(since: now, fraction: fraction)
+                continue
+            }
+            let took = now.timeIntervalSince(pace.since)
+            guard took >= pacing.window else { continue }
+            let bytes = r.job.candidate.bytes
+            let crawls = pacing.crawls(from: pace.fraction, to: fraction, of: bytes, in: took)
+            paces[id] = Pace(since: now, fraction: fraction, crawls: crawls)
+            if crawls, fraction < 0.5, hasAnother(r) {
+                let rate = Pacing.rate(from: pace.fraction, to: fraction, of: bytes, in: took)
+                giveUp(id, because: "It came in at only \(Int(rate / 1000)) KB/s")
+            }
+        }
+    }
+
+    private func hasAnother(_ r: Record) -> Bool { !r.alternates.isEmpty && r.job.attempt < Job.maxAttempts }
+
+    /// Stops a fetch that's under way and lines up the next copy. On its own, as the source may take a while to let go; the
+    /// request stays busy until then, so the loop doesn't take it for one a restart left behind.
+    private func giveUp(_ id: String, because reason: String) {
+        fetches[id]?.cancel()
+        fetches[id] = nil
+        fetchStarted[id] = nil
+        paces[id] = nil
+        Task { await self.next(id, because: reason, rejected: false) }
+    }
+
+    /// Whether a fetch takes one of the places: it's coming in, or it has only just been asked for.
+    private func holdsPlace(_ job: Job) -> Bool {
+        guard let started = fetchStarted[job.id] else { return false }
+        if (job.progress ?? 0) > 0 { return paces[job.id]?.crawls != true }
+        return Date().timeIntervalSince(started) < pacing.settling
     }
 
     /// Start what's waiting, in turn order, while there are slots.
@@ -477,7 +546,8 @@ public actor Pipeline {
         }
         let fetching = records.filter { $0.job.state == .downloading && busy.contains($0.job.id) }
         var streams = fetching.filter { $0.job.stream == true }.count
-        var running = fetching.count - streams
+        var running = fetching.filter { $0.job.stream != true && holdsPlace($0.job) }.count
+        let aside = fetching.count - streams - running
         // What's on its way has its room already.
         var free = records.reduce(room.free) { $1.job.state == .downloading ? $0 - Int64(Double($1.job.candidate.bytes) * (1 - min(max($1.job.progress ?? 0, 0), 1))) : $0 }
         var left = room.limit
@@ -492,7 +562,7 @@ public actor Pipeline {
                 let bytes = records[i].job.candidate.bytes, theirs = weight(records[i])
                 records[i].job.held = bytes >= free ? Held.disk : theirs > 0 && left[w.who.user].map { theirs > $0 } == true ? Held.space : nil
                 guard records[i].job.held == nil else { continue }
-                guard running < (w.express ? Self.parallel + Self.express : Self.parallel) else { continue }
+                guard running < (w.express ? Self.parallel + Self.express : Self.parallel), w.express || aside < Self.aside else { continue }
                 running += 1
                 free -= bytes
                 left[w.who.user]? -= theirs
@@ -511,6 +581,7 @@ public actor Pipeline {
         }
         busy.insert(id)
         fetchStarted[id] = .now
+        paces[id] = nil
         let resuming = records[i].job.state == .downloading
         records[i].job.held = nil
         records[i].job.state = .downloading
@@ -521,12 +592,19 @@ public actor Pipeline {
         // Everything the fetch says is tied to this copy: one given up on mid-fetch (a play-now request moving on from
         // a queue) may still say something while the next copy is already on its way.
         let attempt = records[i].job.attempt
+        // So a source can tell someone's own request from an import working through a playlist.
+        let who = Requester(user: records[i].job.user ?? "", priority: 0, background: records[i].job.importID != nil)
         fetches[id] = Task {
             do {
-                try await source.fetch(offer, into: dir) { event in await self.fetchEvent(id, attempt, event) }
+                try await Requester.$current.withValue(who) {
+                    try await source.fetch(offer, into: dir) { event in await self.fetchEvent(id, attempt, event) }
+                }
+                // Given up on just as it finished: the next copy is being lined up already.
+                guard !Task.isCancelled else { return }
                 self.fetched(id, attempt)
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled else { return }
                 await self.fetchFailed(id, attempt, error)
             }
         }

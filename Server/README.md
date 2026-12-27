@@ -104,8 +104,10 @@ who goes first:
   few turns of a limited source, so a typed search never waits a whole window behind someone's 500-song playlist.
 - **Then priority.** Higher goes first. You (the owner) start at 10, and new users at 0. Users with the same
   priority take turns.
-- **Downloads:** 2 at a time, plus one more that only the top-priority user's own requests can use. So when you try
-  something, it starts at once even if someone else's downloads are running.
+- **Downloads:** 4 at a time, plus one more that only the top-priority user's own requests can use. So when you try
+  something, it starts at once even if someone else's downloads are running. A download that's only waiting for its
+  source to start, or that crawls (under 75 KB/s), doesn't count, so it doesn't hold up the others. If there's another
+  copy of it, that one is tried after two and a half minutes without a byte, or a minute and a half of crawling.
 
 ```bash
 memusic users                     # everyone: priority, searches, requests, delivered, fakes caught
