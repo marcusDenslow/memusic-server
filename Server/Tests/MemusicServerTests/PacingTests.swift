@@ -72,12 +72,13 @@ import Testing
     }
 
     @Test func songsThatOnlyWaitDontHoldUpTheRest() async throws {
-        let waiting = (1 ... 4).map { ["wait\($0)"] }, moving = (1 ... 6).map { ["move\($0)"] }
+        let places = Pipeline.parallel
+        let waiting = (1 ... places).map { ["wait\($0)"] }, moving = (1 ... places + 2).map { ["move\($0)"] }
         try await Self.run(waiting + moving, pacing: .init(settling: 1)) { _, source in
-            try await Self.until(15) { await source.asked.count >= 8 }
+            try await Self.until(15) { await source.asked.count >= places * 2 }
             try await Task.sleep(for: .seconds(4))
-            // All four places went to songs that move, and no more than four.
-            #expect(await source.asked == ["wait1", "wait2", "wait3", "wait4", "move1", "move2", "move3", "move4"])
+            // Every place went to a song that moves, and there are no more than that.
+            #expect(await source.asked.sorted() == (waiting + moving.prefix(places)).map { $0[0] }.sorted())
         }
     }
 
@@ -101,12 +102,12 @@ import Testing
     }
 
     @Test func aCopyThatCrawlsGivesWayAndTheLastOneGoesOnWithoutAPlace() async throws {
-        let crawling = (1 ... 4).map { ["crawl\($0)", "crawl\($0)b"] }
+        let crawling = (1 ... Pipeline.parallel).map { ["crawl\($0)", "crawl\($0)b"] }
         try await Self.run(crawling + [["move1"]], pacing: .init(window: 2)) { _, source in
             try await Self.until(20) { await source.asked.contains("move1") }
             #expect(await source.asked.contains("move1"))
-            try await Self.until(10) { await source.letGo.count == 4 }
-            #expect(await Set(source.letGo) == ["crawl1", "crawl2", "crawl3", "crawl4"])
+            try await Self.until(10) { await source.letGo.count == crawling.count }
+            #expect(await Set(source.letGo) == Set(crawling.map { $0[0] }))
         }
     }
 
@@ -131,6 +132,8 @@ import Testing
         // What somebody asked for is there at once.
         #expect(try written()?.state == .queued)
         await pipeline.start()
+        // Counted from when it's under way: a busy machine can take seconds to begin.
+        try await Self.until(30) { await (pipeline.jobs(for: nil).first?.progress ?? 0) > 0 }
         var writes = Set<Date>()
         let deadline = Date.now.addingTimeInterval(7)
         while Date.now < deadline {

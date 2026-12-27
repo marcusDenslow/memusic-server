@@ -30,6 +30,8 @@ import Testing
         func cancel(_ offer: Offer) async {}
 
         func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
+            // With its own cover: without one, MusicBrainz is asked over the internet, which can take longer than the test waits.
+            try Data(repeating: 1, count: 2000).write(to: directory.appending(path: "cover.jpg"))
             for (n, file) in files.enumerated() {
                 try await Task.sleep(for: gap)
                 let patience = Date.now.addingTimeInterval(30)

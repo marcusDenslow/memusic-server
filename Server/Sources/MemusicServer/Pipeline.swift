@@ -88,8 +88,9 @@ public actor Pipeline {
     private var streamRoot: URL { config.music.appending(path: "stream") }
 
     /// How many requests fetch at once. One that's only waiting for its source to start, or that crawls, doesn't count:
-    /// most copies are in within seconds, and the few that aren't used to hold up everybody else's.
-    static let parallel = 4
+    /// most copies are in within seconds, and the few that aren't used to hold up everybody else's. With four, songs from
+    /// sharers at a few hundred KB/s, too fast to be crawling, still took all the places now and then.
+    static let parallel = 8
     /// …plus this many more, only for the top-priority user's own requests (not imports).
     static let express = 1
     /// How many may wait or crawl on the side.
