@@ -103,6 +103,17 @@ public enum Verifier {
         return report
     }
 
+    /// Where the sound of an MP3 or AAC stops, in kHz, from `Report.levels`; nil when it doesn't stop short. Not a verdict on
+    /// whether it's a fake: an MP3 at 320 made from one at 128 has the first one's cliff, but what's above it slopes (the second
+    /// encoder's own noise), where `cliff` wants a flat floor. So here the fall alone counts: 30 dB in 500 Hz, to 45 dB down.
+    public static func end(of levels: [Float]?) -> Double? {
+        guard let levels else { return nil }
+        for n in levels.indices.dropFirst() where Double(n) * curveStep >= 15000 {
+            if levels[n - 1] - levels[n] >= 30, levels[n...].allSatisfy({ $0 <= -45 }) { return (Double(n) + 0.5) * curveStep / 1000 }
+        }
+        return nil
+    }
+
     /// The spectrum as the verdict sees it: 250 Hz-wide averages relative to the 10–12 kHz reference.
     public static func curve(_ db: [Float], sampleRate rate: Double) -> [Float] {
         let binHz = rate / Double(fftSize)

@@ -43,21 +43,25 @@ public actor Searches {
     /// The offer behind a candidate id, and what to fall back on: other copies from the same source first, then
     /// matching results from the other sources. `own`: nothing out of the owner's folder, for someone who only keeps what
     /// they got themselves (`KeepRule`).
-    func pick(_ candidateID: String, own: Bool = false) async -> (offer: Offer, source: any Source, alternates: [Offer])? {
+    func pick(_ candidateID: String, own: Bool = false, lower wantsLower: Bool = false) async
+        -> (offer: Offer, source: any Source, alternates: [Offer], lower: [Offer])? {
         for session in sessions.values {
             for source in sources {
                 guard let offer = session.results[source.id]?.offers.first(where: { $0.candidate.id == candidateID }) else { continue }
                 if own, owned.contains(source.id) { return nil }
                 var alternates = await source.alternatives(to: offer)
+                let lossless = offer.candidate.bitrate == nil
+                var lower = wantsLower && lossless ? await source.lower(than: offer) : []
                 let wanted = comparable(offer.candidate.title)
                 for other in sources where other.id != source.id && !(own && owned.contains(other.id)) {
-                    alternates += (session.results[other.id]?.offers ?? []).filter {
+                    let same = (session.results[other.id]?.offers ?? []).filter {
                         $0.candidate.kind == offer.candidate.kind && comparable($0.candidate.title) == wanted
                             && abs($0.candidate.files - offer.candidate.files) <= 1 && !$0.candidate.flags.contains(.tooSmall)
-                            && ($0.candidate.bitrate == nil || offer.candidate.bitrate != nil) // lossless stays lossless
                     }
+                    alternates += same.filter { $0.candidate.bitrate == nil || !lossless } // lossless stays lossless
+                    if wantsLower, lossless { lower += same.filter(\.candidate.isGoodLossy) }
                 }
-                return (offer, source, Array(alternates.prefix(5)))
+                return (offer, source, Array(alternates.prefix(5)), Array(lower.prefix(3)))
             }
         }
         return nil

@@ -165,7 +165,7 @@ public enum MemusicServer {
             info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
-            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space"] + (await joins.mode == .off ? [] : ["join"])
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space", "lower"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -407,7 +407,7 @@ public enum MemusicServer {
             let user = try await who(request).user
             // To play it, it may come from anywhere.
             let own = body.stream == true ? false : await notTheOwners(request, user)
-            guard let found = await searches.pick(body.candidate, own: own) else {
+            guard let found = await searches.pick(body.candidate, own: own, lower: body.lower == true) else {
                 if own, await searches.pick(body.candidate) != nil {
                     throw HTTPError(.forbidden, message: "That's in the server owner's own music: you can play it, not download it.")
                 }
@@ -420,7 +420,7 @@ public enum MemusicServer {
                 if keep { keep = await desk.fits(found.offer.candidate.bytes, for: user) }
             }
             let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: body.playlist, user: user,
-                                         stream: body.stream == true, keep: keep)
+                                         stream: body.stream == true, keep: keep, lower: body.lower == true ? found.lower : nil)
             if job.stream != true { await social.carry(to: job, from: await pipeline.jobs(for: job.user)) }
             return job
         }

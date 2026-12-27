@@ -122,6 +122,10 @@ public actor Upgrader {
     /// "artist album" first, then the album's name alone (some sources block some names), where the artist then has
     /// to show in the result itself.
     private func match(_ album: UpgradeWanted, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
+        if let seconds = album.seconds {
+            let song = ImportTrack(title: album.title, artist: album.artist ?? "", album: nil, seconds: seconds, isrc: nil)
+            return await SongFinder(searches: searches, auth: auth).match(song, quality: quality, own: own, lower: false).map { ($0.offer, $0.alternates) }
+        }
         let title = Self.bareAlbum(album.title)
         guard !comparable(title).isEmpty else { return nil }
         var queries = [title]

@@ -29,6 +29,10 @@ public protocol Source: Sendable {
     /// fails or turns out fake.
     func alternatives(to offer: Offer) async -> [Offer]
 
+    /// Copies of the same thing that aren't lossless but good (`LowerQuality`), best first, from the same search: for someone
+    /// who takes those once every lossless copy has failed. None, unless a source says otherwise.
+    func lower(than offer: Offer) async -> [Offer]
+
     /// Gets the offer's files into `directory` (which exists and is empty). Reports as it goes; throws
     /// `FetchFailure` with a reason a person can read when it can't. Restarting after a server restart must work:
     /// pick up a transfer that's already under way rather than asking twice.
@@ -39,6 +43,8 @@ public protocol Source: Sendable {
 }
 
 extension Source {
+    public func lower(than offer: Offer) async -> [Offer] { [] }
+
     /// `fetch`, with `who` it's for as `Requester.current`. Not to be written out inside an actor: built for release on
     /// Linux (Swift 6.4), the actor's code after a `withValue` around a fetch went on outside the actor, and the server
     /// crashed at the first download that came in.

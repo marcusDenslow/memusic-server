@@ -128,7 +128,7 @@ public actor LibrarySource: Source {
             artist: album.artist,
             files: album.tracks.count, bytes: album.tracks.reduce(0) { $0 + $1.bytes },
             seconds: Int(album.tracks.reduce(0) { $0 + $1.seconds }),
-            format: first?.codec ?? "FLAC",
+            format: first?.soundsLike ?? "FLAC",
             bitDepth: lossless ? first?.bitDepth : nil,
             sampleRate: first.map { Int($0.sampleRate) },
             bitrate: lossless ? nil : album.tracks.compactMap(\.kbps).min(),
@@ -144,7 +144,7 @@ public actor LibrarySource: Source {
         var c = Candidate(
             id: stableID("l", track.path), source: id, kind: .song, title: track.title,
             artist: track.artist ?? album.artist,
-            files: 1, bytes: track.bytes, seconds: Int(track.seconds), format: track.format.codec,
+            files: 1, bytes: track.bytes, seconds: Int(track.seconds), format: track.format.soundsLike,
             bitDepth: track.format.isLossless ? track.format.bitDepth : nil,
             sampleRate: Int(track.format.sampleRate),
             bitrate: track.format.isLossless ? nil : track.kbps, tier: Self.tier([track]),
@@ -333,7 +333,8 @@ public actor LibrarySource: Source {
                 number: c["TRACKNUMBER"].flatMap { Int($0.prefix(while: \.isNumber)) },
                 seconds: info.duration, bytes: size,
                 format: AudioFormat(
-                    codec: "FLAC", sampleRate: info.sampleRate, bitDepth: info.bitDepth), kbps: nil)
+                    codec: "FLAC", sampleRate: info.sampleRate, bitDepth: info.bitDepth, madeFrom: c[AudioFormat.madeFromTag]),
+                kbps: c[AudioFormat.madeFromTag].flatMap { Int($0.split(separator: " ").last ?? "") })
         }
         guard let probe = FFmpeg.probe(url) else { return nil }
         let t = probe.tags

@@ -41,12 +41,15 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
     /// Why the last copy was rejected or the job failed, in the Helper's chip wording ("Fake · likely MP3 320").
     /// Kept while a retry runs, so the phone can say what's happening.
     public var reason: String?
-    /// 1 for the first copy, up to `maxAttempts`.
+    /// 1 for the first copy, up to `maxAttempts`; past that for the ones in lower quality (`JobRequest.lower`).
     public var attempt: Int
     /// Waiting in line at the source: our place, when it says.
     public var place: Int?
     /// What the check found, once it has run.
     public var verdict: Verdict?
+    /// It's here, and not lossless: what it is instead, "MP3 320", or "MP3 quality" for a FLAC made from one. nil when it is
+    /// lossless, and from servers without "lower" in `ServerInfo.features`.
+    public var lower: String?
     /// Seconds since 1970, so every client reads it the same way.
     public var created: Double
     /// While downloading: bytes per second right now, and seconds left at that rate.
@@ -135,6 +138,13 @@ public struct Job: Codable, Hashable, Identifiable, Sendable {
             self.verdict = verdict
             self.levels = levels
             self.sampleRate = sampleRate
+        }
+
+        /// A fake: what it was made from, for `AudioFormat.madeFrom`.
+        public var madeFrom: String? {
+            guard case let .transcode(khz)? = verdict else { return nil }
+            if let blocks { return blocks.codec }
+            return Verifier.hasCliff(khz) ? Verifier.likelySource(khz).replacingOccurrences(of: " / V0", with: "") : "Lossy"
         }
     }
 

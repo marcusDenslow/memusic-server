@@ -60,6 +60,10 @@ public enum PluginHost {
             let body = try await request.decode(as: PluginAPI.OfferBody.self, context: context)
             return PluginAPI.Offers(offers: await source.alternatives(to: body.offer))
         }
+        router.post("v1/lower") { request, context -> PluginAPI.Offers in
+            let body = try await request.decode(as: PluginAPI.OfferBody.self, context: context)
+            return PluginAPI.Offers(offers: await source.lower(than: body.offer))
+        }
 
         router.post("v1/fetches") { request, context -> PluginAPI.Started in
             let body = try await request.decode(as: PluginAPI.FetchRequest.self, context: context)

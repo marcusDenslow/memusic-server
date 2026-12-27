@@ -44,6 +44,15 @@ public struct Quality: Hashable, Sendable {
     }
 }
 
+/// What "accept lower quality" lets through, when no lossless copy works out: 256 kbps or better, or a fake that was made
+/// from something like that. Anything less isn't worth having.
+public enum LowerQuality {
+    /// A V0 averages 245 and goes as 256.
+    public static let kbps = 240
+    /// Where the sound of an MP3 at 256 stops, in kHz (`Verifier.likelySource`).
+    public static let khz = 19.0
+}
+
 /// What meMusic plays (only what AVFoundation on iOS decodes: APE, WavPack, OGG, Opus, WMA and DSD would sit there
 /// unplayable), and the images that count as covers.
 public enum AudioFiles {

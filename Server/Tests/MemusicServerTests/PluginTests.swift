@@ -44,6 +44,10 @@ import Testing
             [(try? Self.offer("alt", offer.candidate.title + " (another)"))].compactMap { $0 }
         }
 
+        func lower(than offer: Offer) async -> [Offer] {
+            [(try? Self.offer("mp3", offer.candidate.title + " (MP3)"))].compactMap { $0 }
+        }
+
         func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
             let payload = try offer.decode([String: String].self)
             lastRequester = Requester.current
@@ -98,6 +102,7 @@ import Testing
             let alternatives = await remote.alternatives(to: try FakeSource.offer("a1", "noise one"))
             #expect(alternatives.first?.candidate.title == "noise one (another)")
             #expect(try alternatives.first?.decode([String: String].self)["where"] == "shelf-alt")
+            #expect(await remote.lower(than: try FakeSource.offer("a1", "noise one")).map(\.candidate.title) == ["noise one (MP3)"])
         }
     }
 

@@ -89,6 +89,11 @@ public final class RemoteSource: Source, @unchecked Sendable {
         return reply?.offers ?? []
     }
 
+    public func lower(than offer: Offer) async -> [Offer] {
+        let reply: PluginAPI.Offers? = try? await post("v1/lower", PluginAPI.OfferBody(offer: offer))
+        return reply?.offers ?? []
+    }
+
     public func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {
         let request = PluginAPI.FetchRequest(offer: offer, directory: directory.path, requester: Requester.current)
         var fetch: PluginAPI.Started?

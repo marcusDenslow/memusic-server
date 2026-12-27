@@ -382,10 +382,22 @@ The app's Show what's happening says what each track sounded like. To turn it on
 From 1 January 2027 AcoustID wants that key with every lookup; without it the check stays off. AcoustID is free for
 non-commercial use and asks for at most 3 lookups a second, which the server keeps to.
 
+## Lower quality, for who wants it
+
+Normally it's lossless or nothing. A request or a playlist import can say that lower quality is fine when nothing else is
+found (`"lower": true`; in the app it's a switch, off to begin with). Then, once every lossless copy has failed:
+
+1. a real MP3 or AAC at 256 kbps or better, from the search that was already done. One that was itself made from something
+   poorer is thrown out;
+2. else the best of the fakes that came by, if it was made from something like that.
+
+Never another song, a file that won't play, or anything poorer. A fake gets a comment in its own file,
+`LOSSY_SOURCE=MP3 320`, so the app shows what it is wherever the file ends up, and doesn't count it as lossless.
+
 ## Upgrades to lossless
 
-The app's Settings → Library → Upgrade to lossless sends the albums the phone has only as MP3 or AAC
-(`POST /v1/upgrades`). The server looks for each in turn, behind people searching, and requests the best lossless copy
+The app's Settings → Library → Upgrade to lossless sends the albums, and the songs by themselves, that the phone has only
+in lower quality (`POST /v1/upgrades`). The server looks for each in turn, behind people searching, and requests the best lossless copy
 whose title, artist and track count fit (at the quality picked: CD, hi-res or highest); it's checked like any other
 request, and its delivery tells the phone which album it replaces, so the phone swaps the files in under the old songs.
 `GET /v1/upgrades` says how each is getting on.
@@ -419,6 +431,7 @@ public protocol Source: Sendable {
     func status() async -> SourceStatus
     func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error>   // ranked lists as they arrive
     func alternatives(to offer: Offer) async -> [Offer]                       // other copies, for retries
+    func lower(than offer: Offer) async -> [Offer]                            // good MP3s and AACs of it (optional)
     func fetch(_ offer: Offer, into directory: URL,
                report: @escaping @Sendable (FetchEvent) async -> Void) async throws
     func cancel(_ offer: Offer) async
@@ -486,7 +499,7 @@ JSON over HTTP on port 8484. Every route needs `Authorization: Bearer <token>`, 
 | POST | `/v1/catalog/find` | `[{ title, artist, album, seconds }]` → the same songs as the server has them now, in that order (feature `keeps`) |
 | POST | `/v1/searches` | `{ query }` → results so far, with an `id` |
 | GET | `/v1/searches/{id}` | the whole ranked list so far; `done` once nobody else is answering |
-| POST | `/v1/jobs` | `{ candidate, playlist? }` → the job |
+| POST | `/v1/jobs` | `{ candidate, playlist?, lower? }` → the job |
 | GET | `/v1/jobs` | every request and its state |
 | GET | `/v1/jobs/{id}` | one request with its steps, files and per-track checks (spectrum curves included) |
 | DELETE | `/v1/jobs/{id}` | cancel, and delete what it downloaded |

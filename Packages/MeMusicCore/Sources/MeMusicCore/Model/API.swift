@@ -15,7 +15,8 @@ public struct ServerInfo: Codable, Sendable {
     public var spotifyClientID: String?
     /// What this server can do beyond the basics, for clients to check before offering it: "stream" (play a search
     /// result as it arrives, `JobRequest.stream`), "remove" (delete from it, `CatalogRemoveRequest`), "invite"
-    /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums),
+    /// (`POST /v1/invites`, for the owner), "upgrade" (`POST /v1/upgrades`, lossless copies of lossy albums), "lower"
+    /// (`JobRequest.lower`, `ImportRequest.lower`, and upgrades of single songs),
     /// "social" (`/v1/social`: friends, picks and +1s).
     public var features: [String]?
     /// The caller is the server's owner: may invite people from the phone.
@@ -356,12 +357,16 @@ public struct JobRequest: Codable, Sendable {
     /// With `stream`: file it into the server's library afterwards (the default), or keep it only a week after it
     /// was last played.
     public var keep: Bool?
+    /// No lossless copy works out: take a good MP3 or AAC (`LowerQuality`), or else the best of the fakes, marked as what it is
+    /// (`Job.lower`, `AudioFormat.madeFrom`). Servers with "lower" in `ServerInfo.features`.
+    public var lower: Bool?
 
-    public init(candidate: String, playlist: String? = nil, stream: Bool? = nil, keep: Bool? = nil) {
+    public init(candidate: String, playlist: String? = nil, stream: Bool? = nil, keep: Bool? = nil, lower: Bool? = nil) {
         self.candidate = candidate
         self.playlist = playlist
         self.stream = stream
         self.keep = keep
+        self.lower = lower
     }
 }
 
@@ -427,11 +432,15 @@ public struct ImportRequest: Codable, Sendable {
     public var playlist: String
     public var quality: ImportQuality
     public var tracks: [ImportTrack]
+    /// As `JobRequest.lower`, for each song. false: lossless or nothing. nil (apps from before it): an MP3 of any kind when
+    /// that's all there is, and nothing to fall back on when a lossless copy doesn't work out.
+    public var lower: Bool?
 
-    public init(playlist: String, quality: ImportQuality, tracks: [ImportTrack]) {
+    public init(playlist: String, quality: ImportQuality, tracks: [ImportTrack], lower: Bool? = nil) {
         self.playlist = playlist
         self.quality = quality
         self.tracks = tracks
+        self.lower = lower
     }
 }
 
@@ -521,8 +530,11 @@ public struct UpgradeWanted: Codable, Sendable, Hashable {
     public var tracks: Int
     /// What it is now, for the list: "MP3 320".
     public var format: String?
+    /// A song by itself, not an album: how long it is. Servers with "lower" in `ServerInfo.features`.
+    public var seconds: Int?
 
-    public init(key: String, title: String, artist: String?, year: String? = nil, tracks: Int, format: String? = nil) {
+    public init(key: String, title: String, artist: String?, year: String? = nil, tracks: Int, format: String? = nil, seconds: Int? = nil) {
+        self.seconds = seconds
         self.key = key
         self.title = title
         self.artist = artist

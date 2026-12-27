@@ -55,7 +55,7 @@ import Testing
         return URL(string: "http://127.0.0.1:\(bound)/v2/lookup")!
     }
 
-    func run(hearing title: String, by artist: String, owned: Bool = false) async throws -> Job {
+    func run(hearing title: String, by artist: String, owned: Bool = false, acceptedFake: Bool = false) async throws -> Job {
         let root = FileManager.default.temporaryDirectory.appending(path: "songcheck-\(UUID().uuidString)")
         let bin = root.appending(path: "bin"), peer = root.appending(path: "peer")
         for dir in [bin, peer] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
@@ -63,8 +63,8 @@ import Testing
         let url = try await Self.fakeAcoustID(title: title, artist: artist)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let file = peer.appending(path: "01 - Paranoid Android.wav")
-        try PlayNowTests.noise(file, seed: 7)
+        let file = peer.appending(path: "01 - Paranoid Android." + (acceptedFake ? "flac" : "wav"))
+        if acceptedFake { try TestFLAC.song(upTo: 20.2).write(to: file) } else { try PlayNowTests.noise(file, seed: 7) }
         let config = ServerConfig.fromEnvironment([
             "MEMUSIC_DATA": root.appending(path: "data").path, "MEMUSIC_SPARE_GB": "0",
             "MEMUSIC_ACOUSTID_APP": "test-app", "MEMUSIC_ACOUSTID_KEY": "test-user", "MEMUSIC_ACOUSTID_URL": url.absoluteString,
@@ -77,7 +77,8 @@ import Testing
         let candidate = Candidate(id: "c1", source: "one", kind: .song, title: "Paranoid Android", artist: "Radiohead", files: 1,
                                   bytes: 700_000, seconds: 4, format: "WAV", bitDepth: 16, sampleRate: 44100, bitrate: nil, tier: 0,
                                   flags: [], availability: .init(freeSlot: true, queue: 0, speed: 1_000_000))
-        let job = await pipeline.add(try Offer(candidate: candidate, payload: "x"), alternates: [], playlist: nil, user: await auth.owner)
+        let job = await pipeline.add(try Offer(candidate: candidate, payload: "x"), alternates: [], playlist: nil, user: await auth.owner,
+                                     lower: acceptedFake ? [] : nil)
         var last = job
         let deadline = Date.now.addingTimeInterval(40)
         while Date.now < deadline {
@@ -95,6 +96,16 @@ import Testing
         #expect(job.state == .rejected)
         #expect(job.reason?.contains("Wonderwall by Oasis") == true)
         #expect((job.rejectedChecks ?? job.checks)?.first?.heard?.state == Job.Heard.different)
+    }
+
+    /// Lower quality is accepted, another song isn't: a fake is listened to before it's kept.
+    @Test(arguments: [("Wonderwall", "Oasis", Job.State.rejected, Job.Heard.different), ("Paranoid Android", "Radiohead", .ready, Job.Heard.same)])
+    func aFakeHasToBeTheRightSong(_ title: String, _ artist: String, _ state: Job.State, _ heard: String) async throws {
+        guard FFmpeg.available else { return }
+        let job = try await run(hearing: title, by: artist, acceptedFake: true)
+        #expect(job.state == state)
+        #expect((job.rejectedChecks ?? job.checks)?.first?.heard?.state == heard)
+        #expect(job.lower == (state == .ready ? "MP3 quality" : nil))
     }
 
     /// The owner's own file is what they put there, whatever AcoustID makes of it.

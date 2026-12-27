@@ -43,6 +43,21 @@ public actor Pipeline {
         var after: String?
         /// The owner let it through, whatever room its user has left (`Space`).
         var allowed: Bool?
+        /// Lower quality is accepted (`JobRequest.lower`): the good lossy copies, for once the lossless ones have failed.
+        /// Empty: none (left). nil: lossless only.
+        var lower: [Offer]?
+        /// The best fake so far, kept in case nothing better comes. Only when lower quality is accepted.
+        var aside: Aside?
+    }
+
+    /// A copy that isn't lossless though its files say so, but good, playable and the right song. Its files are in
+    /// `asideFolder`, until it's the one that's sent.
+    struct Aside: Codable {
+        var offer: Offer
+        var checks: [Job.TrackCheck]
+        /// Where its worst track's sound stops.
+        var khz: Double
+        var sending: Bool?
     }
 
     private let config: ServerConfig
@@ -185,7 +200,7 @@ public actor Pipeline {
     // MARK: API
 
     func add(_ offer: Offer, alternates: [Offer], playlist: String?, importID: String? = nil, user: String,
-             stream: Bool = false, keep: Bool = true, replaces: String? = nil, allowed: Bool = false) -> Job {
+             stream: Bool = false, keep: Bool = true, replaces: String? = nil, allowed: Bool = false, lower: [Offer]? = nil) -> Job {
         var job = Job(id: "j" + randomToken(10), candidate: offer.candidate, playlist: stream ? nil : playlist)
         job.importID = importID
         job.replaces = stream ? nil : replaces
@@ -193,7 +208,8 @@ public actor Pipeline {
         if stream { job.stream = true }
         let auth = auth
         Task { await auth.count(user, .request) }
-        records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil, allowed: allowed ? true : nil))
+        records.append(Record(job: job, offer: offer, alternates: alternates, keep: stream ? keep : nil, allowed: allowed ? true : nil,
+                              lower: stream ? nil : lower))
         let i = records.count - 1
         let others = alternates.count
         note(i, "ask", (stream ? "Asked to play \(offer.candidate.title) now, " : "Requested \(offer.candidate.title) ")
@@ -239,6 +255,7 @@ public actor Pipeline {
         // A play-now request that finished is filed already; one still on its way takes its tracks with it.
         if r.job.stream == true, r.job.state != .delivered { await shelf.forget(folder(id)) }
         try? FileManager.default.removeItem(at: folder(id))
+        try? FileManager.default.removeItem(at: asideFolder(id))
         records.removeAll { $0.job.id == id }
         busy.remove(id)
         save()
@@ -302,6 +319,8 @@ public actor Pipeline {
     /// ready yet (they get it when it is) or not any more. One who wants their own gets a request of their own instead.
     func share(_ id: String, with taker: Social.Taker) async {
         let user = taker.user
+        // Not lossless, which the one who asked said was fine. Nobody asked the others.
+        if let r = record(id), r.lower != nil, r.job.lower != nil { return }
         guard !taker.own else { return again(id, for: user) }
         guard let r = record(id), r.job.state == .ready, r.of == nil, r.job.user != user, let item = r.item,
               !records.contains(where: { $0.of == id && $0.job.user == user }) else { return }
@@ -519,7 +538,10 @@ public actor Pipeline {
         }
     }
 
-    private func hasAnother(_ r: Record) -> Bool { !r.alternates.isEmpty && r.job.attempt < Job.maxAttempts }
+    /// One in lower quality only counts once those are being tried: a lossless copy is worth waiting for.
+    private func hasAnother(_ r: Record) -> Bool {
+        !r.alternates.isEmpty && r.job.attempt < Job.maxAttempts || r.offer.candidate.bitrate != nil && r.lower?.isEmpty == false
+    }
 
     /// Stops a fetch that's under way and lines up the next copy. On its own, as the source may take a while to let go; the
     /// request stays busy until then, so the loop doesn't take it for one a restart left behind.
@@ -674,20 +696,29 @@ public actor Pipeline {
         if let songCheckOff { note(i, "check", "Not checking the songs are what they say: \(songCheckOff).") }
         saveSoon()
         let candidate = records[i].offer.candidate, songCheck = songCheck, checkers = checkers
+        let accepts = records[i].lower != nil
+        // One from a library here that says itself it isn't lossless is what it says.
+        let owned = sources[candidate.source]?.archivesDeliveries == false
         Task.detached(priority: .utility) {
             var verdict: Verdict = audio.isEmpty ? .unplayable : .lossy
             for (n, file) in audio.enumerated() {
                 await checkers.enter()
                 await self.trackStarted(id, n)
-                let lossless = Self.isLossless(file)
-                let report = await Verifier.inspect(file, lossless: lossless)
+                let lossless = Self.isLossless(file) && !(owned && Self.isMarked(file))
+                // An MP3 that's taken for being a good one has to be: not 320 kbps made out of 128.
+                let claims = !lossless && accepts && candidate.isGoodLossy
+                let report = await Verifier.inspect(file, lossless: lossless || claims)
                 await checkers.leave()
-                let track = Self.verdict(report.result, lossless: lossless)
+                var track = Self.verdict(report.result, lossless: lossless)
+                if claims {
+                    if let end = Verifier.end(of: report.levels), end < LowerQuality.khz { track = .transcode(end) }
+                    if track == .upsampled || Self.isGoodFake(track) { track = .lossy }
+                }
                 await self.trackChecked(id, n, track, report)
                 if track.severity > verdict.severity { verdict = track }
                 if verdict == .unplayable { break }
-                // A copy already failing the spectrum check isn't worth listening to.
-                if !verdict.isRejected, let songCheck {
+                // A copy already failing the spectrum check isn't worth listening to, unless it may be sent after all.
+                if !verdict.isRejected || accepts && Self.isGoodFake(verdict), let songCheck {
                     let heard = await songCheck.hear(file, claimed: .of(file, tags: Self.tags(file), requested: candidate))
                     await self.trackHeard(id, n, heard)
                 }
@@ -721,6 +752,16 @@ public actor Pipeline {
         case .upsampled: .upsampled
         case .lossless: lossless ? .lossless : .lossy
         }
+    }
+
+    /// A fake made from something good enough for whoever accepts lower quality.
+    static func isGoodFake(_ verdict: Verdict?) -> Bool {
+        if case let .transcode(khz)? = verdict { khz >= LowerQuality.khz } else { false }
+    }
+
+    /// It says itself that it isn't lossless (`AudioFormat.madeFrom`).
+    private static func isMarked(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "flac" && FLACReader.read(url)?.comments[AudioFormat.madeFromTag] != nil
     }
 
     static func isLossless(_ url: URL) -> Bool {
@@ -781,6 +822,7 @@ public actor Pipeline {
         if verdict.isRejected || misheard != nil {
             let user = records[i].job.user, auth = auth
             Task { await auth.count(user, .rejected) }
+            if misheard == nil { setAside(i) }
             try? FileManager.default.removeItem(at: folder(id))
             await next(id, because: misheard ?? label, rejected: true)
             return
@@ -792,6 +834,64 @@ public actor Pipeline {
         records[i].job.state = .finishing
         saveSoon()
         launchFinish(id)
+    }
+
+    // MARK: Lower quality
+
+    private func asideFolder(_ id: String) -> URL { config.inbox.appending(path: id + "-aside") }
+
+    /// Keeps a fake for later, if lower quality is accepted and it's the best one yet: every track plays, is the right song, and
+    /// was made from something good. Only FLAC, which can carry the mark of what it is.
+    private func setAside(_ i: Int) {
+        let r = records[i]
+        guard r.lower != nil, r.job.stream != true, let checks = r.job.checks, !checks.isEmpty, checks.allSatisfy({ $0.state == "done" }),
+              misheard(i) == nil else { return }
+        let fakes = checks.filter { $0.madeFrom != nil }
+        guard fakes.allSatisfy({ Self.isGoodFake($0.verdict) && $0.name.lowercased().hasSuffix(".flac") }),
+              !checks.contains(where: { $0.verdict == .unplayable }) else { return }
+        let khz = fakes.map { if case let .transcode(khz)? = $0.verdict { khz } else { 0 } }.min() ?? 0
+        guard khz > r.aside?.khz ?? 0 else { return }
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: asideFolder(r.job.id).path) { try fm.removeItem(at: asideFolder(r.job.id)) }
+            records[i].aside = nil
+            try fm.moveItem(at: folder(r.job.id), to: asideFolder(r.job.id))
+            records[i].aside = Aside(offer: r.offer, checks: checks, khz: khz)
+        } catch {
+            log("job \(r.job.id): couldn't keep the fake: \(error.localizedDescription)")
+        }
+    }
+
+    /// Nothing better came: the fake that was kept goes to the phone, marked as one.
+    private func sendAside(_ i: Int) -> Bool {
+        let id = records[i].job.id
+        guard let aside = records[i].aside, aside.sending != true else { return false }
+        do { try FileManager.default.moveItem(at: asideFolder(id), to: folder(id)) } catch {
+            records[i].aside = nil
+            log("job \(id): couldn't bring the kept fake back: \(error.localizedDescription)")
+            return false
+        }
+        records[i].aside?.sending = true
+        records[i].offer = aside.offer
+        records[i].job.candidate = aside.offer.candidate
+        records[i].job.checks = aside.checks
+        records[i].job.files = nil
+        records[i].job.verdict = .lossy
+        records[i].job.state = .finishing
+        note(i, "check", "No lossless copy worked out, and no good MP3 or AAC. You accept lower quality, so this is the best of the fakes, "
+            + "marked as what it is: \(Self.quality(aside.checks) ?? "lossy").")
+        log("job \(id): nothing better, sending the best fake")
+        save()
+        return true
+    }
+
+    /// "MP3 quality": what the worst track of a fake really is.
+    static func quality(_ checks: [Job.TrackCheck]) -> String? {
+        let worst = checks.filter { $0.madeFrom != nil }.min { a, b in
+            guard case let .transcode(x)? = a.verdict, case let .transcode(y)? = b.verdict else { return false }
+            return x < y
+        }
+        return worst.map { AudioFormat(codec: "FLAC", sampleRate: 0, madeFrom: $0.madeFrom).short }
     }
 
     // MARK: Play now
@@ -996,10 +1096,21 @@ public actor Pipeline {
         busy.insert(id)
         let dir = folder(id)
         let candidate = r.offer.candidate
+        let fakes = r.aside?.sending == true ? (r.job.checks ?? []).compactMap { c in c.madeFrom.map { (name: c.name, from: $0) } } : []
         Task.detached(priority: .utility) {
+            // In the files themselves, before anything else happens to them. Without it they'd pass for lossless for good.
+            for fake in fakes where !FLACTag.set(AudioFormat.madeFromTag, to: fake.from, in: dir.appending(path: fake.name)) {
+                return await self.unmarked(id)
+            }
             let (item, notes) = await Self.finish(id: id, dir: dir, candidate: candidate)
             await self.finished(id, item, notes: notes)
         }
+    }
+
+    private func unmarked(_ id: String) async {
+        guard let i = index(id) else { return }
+        records[i].aside = nil
+        await next(id, because: "Couldn't mark it as lower quality", rejected: false)
     }
 
     /// Tags for the title, a cover for an album that came without one, and the file list the phone downloads.
@@ -1056,7 +1167,8 @@ public actor Pipeline {
 
     static func format(_ url: URL) -> String? {
         if url.pathExtension.lowercased() == "flac", let info = FLACReader.read(url) {
-            return AudioFormat(codec: "FLAC", sampleRate: info.sampleRate, bitDepth: info.bitDepth).short
+            return AudioFormat(codec: "FLAC", sampleRate: info.sampleRate, bitDepth: info.bitDepth,
+                               madeFrom: info.comments[AudioFormat.madeFromTag]).short
         }
         return FFmpeg.probe(url)?.format.short
     }
@@ -1069,7 +1181,15 @@ public actor Pipeline {
         item.verdict = records[i].job.verdict ?? .lossless
         item.playlist = records[i].job.playlist
         item.replaces = records[i].job.replaces
+        if item.verdict == .lossy {
+            let marked = item.format.flatMap { $0.hasSuffix(" quality") ? $0 : nil }
+            records[i].job.lower = Self.quality(records[i].aside?.sending == true ? records[i].job.checks ?? [] : []) ?? marked ?? records[i].job.candidate.label
+        }
         if records[i].job.stream == true { return await file(id, item) }
+        // What was kept in case this didn't work out.
+        records[i].aside = nil
+        records[i].job.reason = nil
+        try? FileManager.default.removeItem(at: asideFolder(id))
         records[i].item = item
         records[i].job.state = .ready
         let size = ByteCountFormatter.string(fromByteCount: item.files.reduce(0) { $0 + $1.bytes }, countStyle: .file)
@@ -1105,21 +1225,17 @@ public actor Pipeline {
         records[i].job.eta = nil
         if records[i].job.attempt < Job.maxAttempts, !records[i].alternates.isEmpty {
             let alternate = records[i].alternates.removeFirst()
-            if rejected, let checks = records[i].job.checks {
-                records[i].job.rejectedChecks = checks
-                records[i].job.rejectedCopy = records[i].job.attempt
-            }
-            records[i].offer = alternate
-            records[i].job.candidate = alternate.candidate
-            records[i].job.attempt += 1
-            records[i].job.verdict = nil
-            records[i].job.files = nil
-            records[i].job.checks = nil
-            records[i].job.playable = nil
-            records[i].job.state = .queued
-            note(i, "retry", "\(reason). \(rejected ? "Deleted it" : "Gave up on it"), and trying copy \(records[i].job.attempt) of up to \(Job.maxAttempts), from \(sourceName(alternate)) (\(alternate.candidate.label)).")
+            swap(i, for: alternate, rejected: rejected)
+            note(i, "retry", "\(reason). \(!rejected ? "Gave up on it" : records[i].aside?.offer.candidate.id == r.offer.candidate.id ? "Kept it in case nothing better comes" : "Deleted it"), and trying copy \(records[i].job.attempt) of up to \(Job.maxAttempts), from \(sourceName(alternate)) (\(alternate.candidate.label)).")
             log("job \(id): \(reason). Trying copy \(records[i].job.attempt)")
+        } else if records[i].lower?.isEmpty == false, let lossy = records[i].lower?.removeFirst() {
+            swap(i, for: lossy, rejected: rejected)
+            note(i, "retry", "\(reason). That was the last lossless copy worth trying. You accept lower quality, so next is \(lossy.candidate.label), from \(sourceName(lossy)).")
+            log("job \(id): \(reason). Trying \(lossy.candidate.label)")
+        } else if sendAside(i) {
         } else {
+            records[i].aside = nil
+            try? FileManager.default.removeItem(at: asideFolder(id))
             records[i].job.state = rejected ? .rejected : .failed
             records[i].finished = Date().timeIntervalSince1970
             note(i, "fail", "\(reason). " + (records[i].alternates.isEmpty ? "No other copies left to try." : "That was the last of \(Job.maxAttempts) tries."))
@@ -1129,6 +1245,22 @@ public actor Pipeline {
             if job.stream != true { Task { await notifier.failed(job, reason: reason) } }
         }
         saveSoon()
+    }
+
+    /// Lines up another copy.
+    private func swap(_ i: Int, for offer: Offer, rejected: Bool) {
+        if rejected, let checks = records[i].job.checks {
+            records[i].job.rejectedChecks = checks
+            records[i].job.rejectedCopy = records[i].job.attempt
+        }
+        records[i].offer = offer
+        records[i].job.candidate = offer.candidate
+        records[i].job.attempt += 1
+        records[i].job.verdict = nil
+        records[i].job.files = nil
+        records[i].job.checks = nil
+        records[i].job.playable = nil
+        records[i].job.state = .queued
     }
 
     private func sourceName(_ offer: Offer) -> String {
@@ -1142,8 +1274,10 @@ public actor Pipeline {
     private func removeOrphans() {
         let known = Set(records.map(\.job.id))
         let folders = (try? FileManager.default.contentsOfDirectory(at: config.inbox, includingPropertiesForKeys: nil)) ?? []
-        for folder in folders where folder.lastPathComponent.count == 11 && folder.lastPathComponent.hasPrefix("j")
-            && !known.contains(folder.lastPathComponent) {
+        let kept = Set(records.filter { $0.aside != nil && $0.aside?.sending != true }.map { $0.job.id + "-aside" })
+        for folder in folders where [11, 17].contains(folder.lastPathComponent.count) && folder.lastPathComponent.hasPrefix("j")
+            && (folder.lastPathComponent.count == 11 || folder.lastPathComponent.hasSuffix("-aside"))
+            && !known.contains(folder.lastPathComponent) && !kept.contains(folder.lastPathComponent) {
             try? FileManager.default.removeItem(at: folder)
             log("removed \(folder.lastPathComponent) from the inbox: no request owns it")
         }

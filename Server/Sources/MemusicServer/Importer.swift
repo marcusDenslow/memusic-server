@@ -21,10 +21,12 @@ public actor Importer {
         var own: Bool?
         /// The server's owner let all of it through, whatever room its user has (`Space`).
         var allowed: Bool?
+        /// `ImportRequest.lower`.
+        var lower: Bool?
     }
 
     private let auth: Auth
-    private let searches: Searches
+    private let finder: SongFinder
     private let pipeline: Pipeline
     private let store: JSONFile<[Record]>
     private var records: [Record]
@@ -33,7 +35,7 @@ public actor Importer {
 
     public init(config: ServerConfig, auth: Auth, searches: Searches, pipeline: Pipeline) {
         self.auth = auth
-        self.searches = searches
+        finder = SongFinder(searches: searches, auth: auth)
         self.pipeline = pipeline
         store = JSONFile(url: config.data.appending(path: "imports.json"))
         var loaded = store.load() ?? []
@@ -64,9 +66,9 @@ public actor Importer {
                                   searched: 0, requested: 0, notFound: [], done: request.tracks.isEmpty)
         status.songs = request.tracks.map { ImportStatus.Song(title: $0.title, artist: $0.artist, state: "waiting") }
         records.append(Record(status: status, quality: request.quality, tracks: request.tracks, user: user,
-                              created: Date().timeIntervalSince1970, own: own ? true : nil))
+                              created: Date().timeIntervalSince1970, own: own ? true : nil, lower: request.lower))
         store.save(records)
-        log("import “\(request.playlist)” for \(user): \(request.tracks.count) songs, \(request.quality.rawValue)")
+        log("import “\(request.playlist)” for \(user): \(request.tracks.count) songs, \(request.quality.rawValue)\(request.lower == true ? ", lower quality if need be" : "")")
         work()
         return status
     }
@@ -157,14 +159,15 @@ public actor Importer {
                 let track = r.tracks[n]
                 setSong(r.status.id, n, "searching")
                 let who = await auth.requester(user, background: true)
-                let found = await Requester.$current.withValue(who) { await match(track, quality: r.quality, own: r.own == true) }
+                let found = await Requester.$current.withValue(who) { await finder.match(track, quality: r.quality, own: r.own == true, lower: r.lower) }
                 // Removed while its song was being looked for: drop what was found.
                 guard records.contains(where: { $0.status.id == r.status.id }) else { continue }
                 var requested: Job?
                 if let found {
                     let job = await pipeline.add(found.offer, alternates: found.alternates, playlist: r.status.playlist,
                                                  importID: r.status.id, user: user,
-                                                 allowed: records.first { $0.status.id == r.status.id }?.allowed == true)
+                                                 allowed: records.first { $0.status.id == r.status.id }?.allowed == true,
+                                                 lower: r.lower == true ? found.lower : nil)
                     requested = job
                 }
                 // Indexes move when an import is removed, so find it again after every suspension.
@@ -210,47 +213,6 @@ public actor Importer {
             return Requester.before(ra, lastTurn[ua] ?? .distantPast, rb, lastTurn[ub] ?? .distantPast)
                 ?? ((records[a].created ?? 0, a) < (records[b].created ?? 0, b))
         }
-    }
-
-    /// "artist title" first. Some sources block some names (a search with "deftones" in it can come back empty), so
-    /// then the title alone, then title and album: without the artist in the words, a match must show the artist in
-    /// its folder or file names. Title and length must agree either way; the quality preset picks among the rest.
-    private func match(_ track: ImportTrack, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
-        let title = Self.bareTitle(track.title), artist = Self.mainArtist(track.artist)
-        let wanted = comparable(title), who = comparable(artist)
-        guard !wanted.isEmpty else { return nil }
-        var queries = ["\(artist) \(title)", title]
-        if let album = track.album, comparable(album) != wanted { queries.append("\(title) \(album)") }
-        for (n, query) in queries.map(Self.searchable).enumerated() where !query.isEmpty {
-            if let found = await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality, own: own) {
-                return found
-            }
-        }
-        return nil
-    }
-
-    private func attempt(_ query: String, wanted: String, artist: String?, track: ImportTrack,
-                         quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
-        if let who = Requester.current { await auth.count(who.user, .search) }
-        var results = await searches.start(query)
-        let deadline = Date().addingTimeInterval(40)
-        while !results.done, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(800))
-            results = await searches.results(results.id) ?? results
-        }
-        let fits = results.candidates.enumerated().filter { _, c in
-            guard c.kind == .song, !c.flags.contains(.tooSmall), !(own && searches.owned.contains(c.source)) else { return false }
-            let title = comparable(c.title)
-            guard title.contains(wanted) || wanted.contains(title), title.count >= wanted.count / 2 else { return false }
-            if let a = track.seconds, let b = c.seconds, abs(a - b) > 6 { return false } // another version
-            if let artist, !artist.isEmpty, !comparable((c.artist ?? "") + (c.context ?? "") + c.title).contains(artist) { return false }
-            return true
-        }
-        // Quality preset first, then the server's own ranking (the order results came in).
-        guard let best = fits.min(by: { Self.rank($0.element, quality) * 1000 + $0.offset < Self.rank($1.element, quality) * 1000 + $1.offset })
-        else { return nil }
-        guard let picked = await searches.pick(best.element.id, own: own) else { return nil }
-        return (picked.offer, picked.alternates)
     }
 
     /// Lower is better. Lossless always beats lossy; then the preset's idea of the right resolution.

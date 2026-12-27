@@ -13,6 +13,7 @@ import MeMusicCore
 /// | GET | `/v1/searches/{id}?after=N&wait=S` | `SearchState`, once its version passes N (or S seconds go by) |
 /// | DELETE | `/v1/searches/{id}` | stop it |
 /// | POST | `/v1/alternatives` | `OfferBody` → `Offers`: other copies of the same thing, best first |
+/// | POST | `/v1/lower` | `OfferBody` → `Offers`: good copies of it that aren't lossless (404 from plugins built before this) |
 /// | POST | `/v1/fetches` | `FetchRequest` → `Started`. The same offer into the same folder again joins the fetch already running |
 /// | GET | `/v1/fetches/{id}?after=N&wait=S` | `FetchState`: the events from N on, whether it's done, and why it failed |
 /// | DELETE | `/v1/fetches/{id}` | stop following it (the server lost interest; the files stay) |
