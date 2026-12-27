@@ -838,7 +838,11 @@ public enum MemusicServer {
                       parsed.path.count > 1 else {
                     throw HTTPError(.badRequest, message: "That isn't an ntfy topic address, like https://ntfy.sh/your-topic.")
                 }
-                await auth.setNtfy(try await who(request).user, url)
+                let user = try await who(request).user
+                guard await notifier.allows(url, for: user) else {
+                    throw HTTPError(.badRequest, message: "That address isn't out on the internet. Use an ntfy anyone can reach, like https://ntfy.sh/your-topic.")
+                }
+                await auth.setNtfy(user, url)
             } else {
                 await auth.setNtfy(try await who(request).user, nil)
             }

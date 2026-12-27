@@ -261,11 +261,14 @@ public actor Auth {
         return PairCode(code: code, expires: now + life, urls: urls)
     }
 
-    /// Six digits are only safe if guessing is slow: after five wrong codes in a minute, everyone waits.
+    /// Six digits are only safe if guessing is slow: after five wrong codes in a minute, everyone with a short code waits.
+    /// An invite's long code can't be guessed, so it never waits and a wrong one isn't counted: otherwise anyone who can
+    /// reach the server could keep every invite from working, with five wrong codes a minute.
     func pair(code: String, device: String, from address: String?) throws -> String {
         let now = Date().timeIntervalSince1970
+        let guessable = code.count < 20
         failedPairs = failedPairs.filter { now - $0 < 60 }
-        guard failedPairs.count < 5 else { throw HTTPError(.tooManyRequests, message: "Too many wrong codes. Wait a minute.") }
+        guard !guessable || failedPairs.count < 5 else { throw HTTPError(.tooManyRequests, message: "Too many wrong codes. Wait a minute.") }
         let user: String
         if let reviewCode, code == reviewCode {
             // A demo server's reviewers: their own user, never the owner.
@@ -274,7 +277,7 @@ public actor Auth {
             user = entry.user
             codes[code] = nil
         } else {
-            failedPairs.append(now)
+            if guessable { failedPairs.append(now) }
             log("pairing: wrong code from \(address ?? "unknown address")")
             throw HTTPError(.forbidden, message: "That code is wrong or has expired. Run `memusic pair` for a new one.")
         }
