@@ -98,6 +98,46 @@ import Testing
         return results
     }
 
+    /// Another library of the owner's, behind a plugin that says what it is only once it has been reached.
+    final class Shelf: Source, @unchecked Sendable {
+        let id = "shelf", name = "Shelf"
+        private let lock = NSLock()
+        private var reached = false
+        var archivesDeliveries: Bool { lock.withLock { !reached } }
+
+        func status() async -> SourceStatus { SourceStatus(id: id, name: name, ready: true) }
+        func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error> {
+            lock.withLock { reached = true }
+            return AsyncThrowingStream { out in
+                let offers = [("Here", nil), ("Found", true)].compactMap { title, keep -> Offer? in
+                    var c = Candidate(id: "s-\(title)", source: "shelf", kind: .album, title: title, artist: "Band", files: 9, bytes: 1000, seconds: nil, format: "FLAC",
+                                      bitDepth: 16, sampleRate: 44100, bitrate: nil, tier: 0, flags: [], availability: .init(freeSlot: true, queue: 0, speed: 0))
+                    c.keep = keep
+                    return try? Offer(candidate: c, payload: title)
+                }
+                out.yield(SourceResults(offers: offers, answered: 1))
+                out.finish()
+            }
+        }
+        func alternatives(to offer: Offer) async -> [Offer] { [] }
+        func cancel(_ offer: Offer) async {}
+        func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws {}
+    }
+
+    @Test func whatAPluginSaysIsTheOwnersIsTheirs() async throws {
+        let searches = Searches(sources: [Shelf()])
+        var results = await searches.start("band")
+        for _ in 0 ..< 50 where !results.done {
+            try await Task.sleep(for: .milliseconds(50))
+            results = await searches.results(results.id) ?? results
+        }
+        #expect(results.candidates.count == 2)
+        #expect(await searches.pick("s-Here", own: true) == nil)
+        #expect(await searches.pick("s-Here") != nil)
+        // It isn't there yet, and is fetched for whoever asks.
+        #expect(await searches.pick("s-Found", own: true) != nil)
+    }
+
     @Test func everythingSaysWhetherItsYoursToKeep() async throws {
         let w = try await S.world { w in
             try S.album(w.mounted.appending(path: "Band - Mounted"), ["Zero"])

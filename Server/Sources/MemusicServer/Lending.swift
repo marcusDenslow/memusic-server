@@ -1,6 +1,12 @@
 import Foundation
 import MeMusicCore
 
+/// What people hear together: on whose air, and in which jam.
+struct Hearing: Codable, Hashable, Sendable {
+    var host: String
+    var jam: String?
+}
+
 /// Music that goes along with what friends send each other (`/v1/social/lend`): whoever is sent a song, or is in a jam or
 /// a shared playlist with it, can play it, also when it isn't in what they see on this server. A song the sender has here
 /// is lent as it is, the same file on the disk (a hard link). One that's only on their phone gets a ticket, and the phone
@@ -8,10 +14,11 @@ import MeMusicCore
 ///
 ///     music/lent/<person>/<loan>/   the song, and its cover
 ///
-/// Theirs to play and to download, not in their list of albums, and gone `days` after it was last played. Who may lend to
+/// Theirs to play and never to keep, not in their list of albums, and gone `days` after it was last played. Who may lend to
 /// whom is checked before this is asked (`Making.lend`). Open tickets are in data/tickets.json.
 ///
-/// What was only lent for a jam, or for listening along (`LendRequest.passing`), goes minutes after that's over.
+/// What was only lent for a jam, or for listening along (`LendRequest.passing`), goes minutes after that's over. It can't be
+/// sent on, and what was sent for good only to somebody who sees the friend it came from.
 actor Lending {
     struct Ticket: Codable {
         var id: String
@@ -23,14 +30,24 @@ actor Lending {
         var made: Double
         /// Only for as long as they hear the same thing. nil: as before there was such a thing.
         var passing: Bool?
+        /// What each of them would hear it in.
+        var hearing: [String: Hearing]?
     }
 
     /// In a loan's folder: it's only for a jam, or for listening along. Sent as well, it no longer is.
     private static let mark = ".passing"
+    /// What's in there: what it's for, and since when none of that is on any more. Empty in one from before 28 December 2026.
+    private struct Passing: Codable {
+        var hearing: Set<Hearing> = []
+        var over: Double?
+    }
+    /// In a loan's folder: the friend it came from.
+    private static let origin = ".from"
     /// In a loan's folder: what the sender calls it. Its tags may say something else, once they've changed that on their phone.
     static let called = ".song"
-    /// How long after that is over, and after they last played it, it stays: a jam may go on in a moment.
-    static let grace: Double = 20 * 60
+    /// How long after that is over it stays: a jam may go on in a moment. That it's over is noticed within a few minutes
+    /// (`Making.clearPassing`), and the review notes promise half an hour in all.
+    static let grace: Double = 15 * 60
 
     /// `bytes`: of one song, and `held` of all that phones have sent for one person. `spare`: this much of the disk stays free.
     static let limits = (songs: ParcelRequest.most, tickets: 2000, bytes: Int64(2) << 30, held: Int64(50) << 30, cover: 5 << 20, spare: Int64(5) << 30, days: 30.0, open: 7.0)
@@ -56,8 +73,9 @@ actor Lending {
 
     /// Sees to it that each of these people can play each of these songs. A ticket for every song that has to come from the
     /// sender's phone; nil where nothing is needed any more. `exact`: the copy the sender plays, and not another one of the same
-    /// song (`FoundSong.exact`). `spare`: till it comes, they all have another one.
-    func lend(_ songs: [SongName], to names: [String], from user: String, parcel: String? = nil, passing: Bool = false, exact: Bool = false) async -> [(ticket: String?, spare: Bool)] {
+    /// song (`FoundSong.exact`). `spare`: till it comes, they all have another one. `hearing`: what each would hear it in, when it's `passing`.
+    func lend(_ songs: [SongName], to names: [String], from user: String, parcel: String? = nil, passing: Bool = false, hearing: [String: Hearing] = [:],
+              exact: Bool = false) async -> [(ticket: String?, spare: Bool)] {
         let songs = Array(songs.prefix(Self.limits.songs)), sender = await social.viewer(for: user)
         let all = await catalog.found(songs, for: sender, together: passing)
         var needing = songs.map { _ in [String]() }, spare = songs.map { _ in true }
@@ -69,15 +87,23 @@ actor Lending {
             let mine = from.friends == sender.friends ? all : await catalog.found(songs, for: from, together: passing)
             let theirs = await catalog.found(songs, for: await social.viewer(for: name), together: passing)
             var linked = false
+            // What the sender only has from a friend isn't theirs to give.
+            var barred = Set<Int>(), came: [Int: String] = [:]
+            for i in songs.indices {
+                guard let track = mine[i].track, track.lent == true, let file = await catalog.file(track.id, for: from) else { continue }
+                let loan = file.deletingLastPathComponent()
+                came[i] = (try? String(contentsOf: loan.appending(path: Self.origin), encoding: .utf8)) ?? ""
+                if !passing, Self.isPassing(loan) || !circle.sees(came[i]!) { barred.insert(i) }
+            }
             // There from a jam, and now it's sent to them: it stays as long as anything that's sent.
-            if !passing { for song in theirs where song.track?.lent == true { await settle(song.track!.id, for: name) } }
+            if !passing { for i in songs.indices where !barred.contains(i) && theirs[i].track?.lent == true { await settle(theirs[i].track!.id, for: name) } }
             func does(_ song: FoundSong) -> Bool { song.track != nil && !(exact && song.exact == false) }
             for i in songs.indices where !does(theirs[i]) {
                 var has = theirs[i].track != nil
-                if let track = mine[i].track, !has || does(mine[i]), let file = await catalog.file(track.id, for: from) {
+                if let track = mine[i].track, !barred.contains(i), !has || does(mine[i]), let file = await catalog.file(track.id, for: from) {
                     var cover: URL?
                     if let album = mine[i].albumID { cover = await catalog.cover(album, for: from) }
-                    if link(file, cover, to: name, called: songs[i], passing: passing) {
+                    if link(file, cover, to: name, called: songs[i], from: came[i] ?? user, passing: passing ? Passing(hearing: Set([hearing[name]].compactMap { $0 })) : nil) {
                         linked = true
                         if does(mine[i]) { continue }
                         has = true
@@ -93,21 +119,21 @@ actor Lending {
             guard !needing[i].isEmpty else { return nil }
             // Asked for already, and not here yet: the same one.
             if let at = open.firstIndex(where: { $0.from == user && $0.song == songs[i] && $0.parcel == parcel && Set($0.to).isSuperset(of: needing[i]) }) {
-                if !passing { open[at].passing = nil }
+                if !passing { (open[at].passing, open[at].hearing) = (nil, nil) } else if open[at].passing == true { open[at].hearing = (open[at].hearing ?? [:]).merging(hearing) { $1 } }
                 return open[at].id
             }
             guard open.count(where: { $0.from == user }) < Self.limits.tickets else { return nil }
-            let new = Ticket(id: "k" + randomToken(12), from: user, to: needing[i], song: songs[i], parcel: parcel, made: now(), passing: passing ? true : nil)
+            let new = Ticket(id: "k" + randomToken(12), from: user, to: needing[i], song: songs[i], parcel: parcel, made: now(), passing: passing ? true : nil, hearing: passing ? hearing : nil)
             open.append(new)
             return new.id
         }
-        if open.count != tickets.count || open.map(\.passing) != tickets.map(\.passing) { tickets = open }
+        if open.count != tickets.count || open.map(\.passing) != tickets.map(\.passing) || open.map(\.hearing) != tickets.map(\.hearing) { tickets = open }
         return zip(out, spare).map { ($0, $0 != nil && $1) }
     }
 
     /// The same file in somebody's folder. By where it comes from, so lending it twice is lending it once.
-    private func link(_ file: URL, _ cover: URL?, to name: String, called song: SongName, passing: Bool) -> Bool {
-        put(file, as: file.lastPathComponent, cover, in: folder(name).appending(path: stableID("l", file.path)), called: song, passing: passing)
+    private func link(_ file: URL, _ cover: URL?, to name: String, called song: SongName, from origin: String, passing: Passing?) -> Bool {
+        put(file, as: file.lastPathComponent, cover, in: folder(name).appending(path: stableID("l", file.path)), called: song, from: origin, passing: passing)
     }
 
     /// Not only for a jam any more.
@@ -117,11 +143,24 @@ actor Lending {
 
     private func settle(_ loan: URL) { try? FileManager.default.removeItem(at: loan.appending(path: Self.mark)) }
 
-    private func put(_ file: URL, as title: String, _ cover: URL?, in folder: URL, called song: SongName, passing: Bool) -> Bool {
+    private static func isPassing(_ loan: URL) -> Bool { FileManager.default.fileExists(atPath: loan.appending(path: mark).path) }
+
+    /// Written over what's there, and not beside it first: the folder's own date says when it was last played.
+    private func note(_ passing: Passing, on loan: URL) { try? JSONEncoder().encode(passing).write(to: loan.appending(path: Self.mark)) }
+
+    private func passing(_ loan: URL) -> Passing? {
+        guard let data = try? Data(contentsOf: loan.appending(path: Self.mark)) else { return nil }
+        return (try? JSONDecoder().decode(Passing.self, from: data)) ?? Passing()
+    }
+
+    /// `passing`: it's only for this. nil: sent for good.
+    private func put(_ file: URL, as title: String, _ cover: URL?, in folder: URL, called song: SongName, from origin: String, passing: Passing?) -> Bool {
         let fm = FileManager.default, name = try? JSONEncoder().encode(song)
         func same(_ from: URL, _ to: URL) throws { do { try fm.linkItem(at: from, to: to) } catch { try fm.copyItem(at: from, to: to) } }
         if fm.fileExists(atPath: folder.path) {
-            if !passing { settle(folder) }
+            if let passing {
+                if let there = self.passing(folder) { note(Passing(hearing: there.hearing.union(passing.hearing)), on: folder) }
+            } else { settle(folder) }
             try? name?.write(to: folder.appending(path: Self.called), options: .atomic)
             return true
         }
@@ -131,7 +170,8 @@ actor Lending {
             try fm.createDirectory(at: half, withIntermediateDirectories: true)
             try same(file, half.appending(path: title))
             if let cover { try? same(cover, half.appending(path: "cover." + cover.pathExtension)) }
-            if passing { try Data().write(to: half.appending(path: Self.mark)) }
+            if let passing { try JSONEncoder().encode(passing).write(to: half.appending(path: Self.mark)) }
+            try Data(origin.utf8).write(to: half.appending(path: Self.origin))
             try name?.write(to: half.appending(path: Self.called))
             try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.moveItem(at: half, to: folder)
@@ -201,10 +241,11 @@ actor Lending {
             throw Refusal(.unusable, "That file isn't music, or arrived damaged.")
         }
         guard let now = tickets.first(where: { $0.id == id }) else { throw Refusal(.gone, "Nobody's waiting for that song any more.") }
-        ticket.passing = now.passing // sent for good while this was read
+        (ticket.passing, ticket.hearing) = (now.passing, now.hearing) // sent for good while this was read
         let picture = root.appending(path: ".incoming/\(id).jpg"), cover = fm.fileExists(atPath: picture.path) ? picture : nil
         for person in ticket.to {
-            guard put(named, as: given, cover, in: folder(person).appending(path: id), called: ticket.song, passing: ticket.passing == true) else {
+            guard put(named, as: given, cover, in: folder(person).appending(path: id), called: ticket.song, from: ticket.from,
+                      passing: ticket.passing == true ? Passing(hearing: Set([ticket.hearing?[person]].compactMap { $0 })) : nil) else {
                 throw Refusal(.full, "The server couldn't write the file.")
             }
             await catalog.lentChanged(person)
@@ -247,19 +288,29 @@ actor Lending {
         }
     }
 
-    /// Nobody they were hearing it with is on any more.
-    func clearPassing(for user: String) async {
+    /// What was only for hearing it together goes a while after that's over, whatever else they've gone on to and also when they
+    /// play it again. `hearing`: what they're in now.
+    func clearPassing(for user: String, hearing: Set<Hearing>) async {
         let fm = FileManager.default, cutoff = now() - Self.grace
+        // From before it was noted what for: as long as they're in anything.
+        func isOn(_ what: some Collection<Hearing>) -> Bool { what.isEmpty ? !hearing.isEmpty : what.contains(where: hearing.contains) }
         var went = false
-        for loan in (try? fm.contentsOfDirectory(at: folder(user), includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-            guard fm.fileExists(atPath: loan.appending(path: Self.mark).path),
-                  let played = try? loan.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, played.timeIntervalSince1970 < cutoff else { continue }
-            try? fm.removeItem(at: loan)
-            went = true
+        for loan in (try? fm.contentsOfDirectory(at: folder(user), includingPropertiesForKeys: nil)) ?? [] {
+            guard var passing = passing(loan) else { continue }
+            if isOn(passing.hearing) {
+                guard passing.over != nil else { continue }
+                passing.over = nil
+            } else if let over = passing.over {
+                guard over <= cutoff else { continue }
+                try? fm.removeItem(at: loan)
+                went = true
+                continue
+            } else { passing.over = now() }
+            note(passing, on: loan)
         }
         if went { await catalog.lentChanged(user) }
         // On their way for nothing.
-        let left = tickets.filter { !($0.passing == true && $0.made < cutoff && $0.to == [user]) }
+        let left = tickets.filter { !($0.passing == true && $0.made < cutoff && $0.to == [user] && !isOn([$0.hearing?[user]].compactMap { $0 })) }
         if left.count != tickets.count { tickets = left }
     }
 

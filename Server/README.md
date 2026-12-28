@@ -96,8 +96,9 @@ memusic pair --user ola
 ```
 
 Each user sees only their own requests, inbox and playlist imports, unless they choose to share more (see *Friends*).
-What they get is archived in `data/music/users/<name>/`, not your library. Your library is still searched for them, though: an album you already
-have is copied to them straight from disk, with no download.
+What they get is archived in `data/music/users/<name>/`, not your library. Your library is still searched for them, though. In Homespun from
+the App Store they can play an album you already have, but not download it, unless you allow that (see *Who may download what* below). Other
+clients that don't ask for this rule get a copy straight from disk.
 
 Everyone shares the server's sources, and a source with a limit (searches per minute, say) shares it out. Here is
 who goes first:
@@ -457,7 +458,8 @@ The program inside is a `Source` (`Sources/MemusicPluginKit/Source.swift`) serve
 public protocol Source: Sendable {
     var id: String { get }                 // stable, stored with every request: "bandcamp"
     var name: String { get }               // "Bandcamp"
-    var archivesDeliveries: Bool { get }   // false if the files already live in the user's library
+    var archivesDeliveries: Bool { get }   // false if the files already live in the owner's library: others can then play them, not keep them,
+                                           // but for results with `keep = true` (not there yet, and fetched for whoever asks)
     func status() async -> SourceStatus
     func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error>   // ranked lists as they arrive
     func alternatives(to offer: Offer) async -> [Offer]                       // other copies, for retries

@@ -104,12 +104,15 @@ import Testing
             try age(500)
             await making.clearPassing()
             #expect(left() == 1)
-            // Over, it has a while yet, and then it's gone.
+            // Over, it has a while yet, and then it's gone. That he plays it again makes no difference.
             #expect(try await ola.status(.delete, "social/air") == .noContent)
-            try age(5)
             await making.clearPassing()
             #expect(left() == 1)
-            try age(25)
+            w.clock.advance(10 * 60)
+            try age(0)
+            await making.clearPassing()
+            #expect(left() == 1)
+            w.clock.advance(5 * 60)
             await making.clearPassing()
             #expect(left() == 0)
             #expect(try await owner.get([FoundSong].self, "social/songs?q=Secret").isEmpty)
@@ -121,9 +124,68 @@ import Testing
             #expect(try await ola.status(.post, "social/gifts", GiftRequest(to: "owner", song: T.song("Secret"))) == .noContent)
             #expect(try await ola.status(.post, "social/lend", LendRequest(to: ["owner"], songs: [T.song("Secret")])) == .ok)
             #expect(try await ola.status(.delete, "social/air") == .noContent)
-            try age(25)
+            for _ in 0 ..< 2 {
+                await making.clearPassing()
+                w.clock.advance(25 * 60)
+            }
             await making.clearPassing()
             #expect(left() == 1)
+        }
+    }
+
+    /// Straight on into somebody else's jam: what the first one was for goes all the same, and what the second is for stays.
+    @Test func aSongGoesWithItsOwnJam() async throws {
+        let w = try await T.world()
+        try await T.phones(w) { owner, ola, kim, making async throws in
+            for phone in [owner, ola, kim] { try await phone.share() }
+            let folder = w.config.lent.appending(path: Catalog.lentName("owner"))
+            @Sendable func left() -> Int { ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).count }
+            func jam(_ phone: SocialTests.Phone, _ id: String) async throws {
+                _ = try await phone.send(.put, "social/air", AirState(song: T.song("Secret"), playing: true, position: 0, jam: AirJam(id: id, with: ["owner"])))
+            }
+            let wanted = LendRequest(to: ["owner"], songs: [T.song("Secret")], passing: true)
+            try await jam(ola, "j1")
+            #expect(try await ola.status(.post, "social/lend", wanted) == .ok)
+            try await jam(kim, "k1")
+            #expect(try await ola.status(.delete, "social/air") == .noContent)
+            await making.clearPassing()
+            // Her next jam is another one.
+            try await jam(ola, "j2")
+            w.clock.advance(15 * 60)
+            for (phone, id) in [(kim, "k1"), (ola, "j2")] { try await jam(phone, id) }
+            await making.clearPassing()
+            #expect(left() == 0)
+            // Lent for the one that's on, it stays as long as that is.
+            #expect(try await ola.status(.post, "social/lend", wanted) == .ok)
+            for _ in 0 ..< 2 {
+                w.clock.advance(20 * 60)
+                try await jam(ola, "j2")
+                await making.clearPassing()
+            }
+            #expect(left() == 1)
+        }
+    }
+
+    @Test func whatAFriendLentIsntYoursToSend() async throws {
+        let w = try await T.world()
+        try await T.phones(w) { owner, ola, kim, making async throws in
+            for phone in [owner, ola, kim] { _ = try await phone.send(.put, "social/settings", SocialSettings(on: true, gifts: true)) }
+            let kims = w.config.lent.appending(path: Catalog.lentName("Kim"))
+            func sendOn() async throws { #expect(try await owner.status(.post, "social/lend", LendRequest(to: ["Kim"], songs: [T.song("Secret")])) == .ok) }
+            // Only for a jam: to nobody.
+            _ = try await ola.send(.put, "social/air", AirState(song: T.song("Secret"), playing: true, position: 0, jam: AirJam(id: "j1", with: ["owner"])))
+            #expect(try await ola.status(.post, "social/lend", LendRequest(to: ["owner"], songs: [T.song("Secret")], passing: true)) == .ok)
+            #expect(try await !owner.get([FoundSong].self, "social/songs?q=Secret").isEmpty)
+            try await sendOn()
+            #expect(!FileManager.default.fileExists(atPath: kims.path))
+            // Sent for good: to somebody Ola sees, as on a playlist they share, and to nobody else.
+            #expect(try await ola.status(.post, "social/lend", LendRequest(to: ["owner"], songs: [T.song("Secret")])) == .ok)
+            _ = try await ola.send(.put, "social/settings", SocialSettings(on: true, hidden: ["Kim"], gifts: true))
+            try await sendOn()
+            #expect(!FileManager.default.fileExists(atPath: kims.path))
+            _ = try await ola.send(.put, "social/settings", SocialSettings(on: true, gifts: true))
+            try await sendOn()
+            #expect(FileManager.default.fileExists(atPath: kims.path))
         }
     }
 }

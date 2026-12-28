@@ -66,7 +66,8 @@ public struct Candidate: Codable, Hashable, Identifiable, Sendable {
     /// How many people share this same thing (the best copy is the one offered).
     public var copies: Int?
     /// false: it's in the server owner's own folder and the one searching isn't them, so it can be played (`JobRequest.stream`)
-    /// but not kept when only their own music is theirs to keep (`KeepRule`). nil from servers without "keeps".
+    /// but not kept when only their own music is theirs to keep (`KeepRule`). nil from servers without "keeps". From a source whose
+    /// music is the owner's (`Source.archivesDeliveries` false) to the server: true for what it would still have to find.
     public var keep: Bool?
 
     public init(id: String, source: String, kind: Kind, title: String, artist: String?, files: Int, bytes: Int64,

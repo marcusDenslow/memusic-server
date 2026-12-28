@@ -79,16 +79,29 @@ actor Air {
     }
 
     /// Whether these two are hearing the same thing, or are asked to: then songs go from one to the other.
-    func together(_ a: String, _ b: String) -> Bool {
-        func with(_ host: String, _ other: String) -> Bool {
-            guard let there = station(host, for: other) else { return false }
-            return there.listeners[other].map { now() - $0 < Self.gone } ?? false || there.state.jam?.with?.contains(other) == true
-        }
-        return with(a, b) || with(b, a)
+    func together(_ a: String, _ b: String) -> Bool { hears(b, a) || hears(a, b) }
+
+    private func hears(_ name: String, _ host: String) -> Bool {
+        guard let there = station(host, for: name) else { return false }
+        return there.listeners[name].map { now() - $0 < Self.gone } ?? false || there.state.jam?.with?.contains(name) == true
     }
 
-    /// On air themselves, listening to somebody, or asked into a jam that's on: songs that are only for that stay.
-    func isHearing(_ name: String) -> Bool { station(name) != nil || stations.keys.contains { together($0, name) } }
+    /// What a song from one of them is for, when it's only for hearing it together: on whose air, and in which jam.
+    func hearing(_ name: String, with other: String) -> Hearing? {
+        guard let host = [other, name].first(where: { hears($0 == name ? other : name, $0) }) ?? [other, name].first(where: { station($0) != nil }) else { return nil }
+        return Hearing(host: host, jam: station(host, for: name)?.state.jam?.id)
+    }
+
+    /// Everything somebody is in now: on air themselves, listening to somebody, or asked into a jam that's on. Songs that are only
+    /// for that stay. Each both with and without its jam, for a song from before that began.
+    func hearing(_ name: String) -> Set<Hearing> {
+        var all = Set<Hearing>()
+        for host in stations.keys where host == name ? station(name) != nil : hears(name, host) {
+            all.insert(Hearing(host: host))
+            all.insert(Hearing(host: host, jam: station(host, for: name)?.state.jam?.id))
+        }
+        return all
+    }
 
     /// These people can play something they couldn't: whoever they listen to is told anew.
     func heard(more people: [String]) {

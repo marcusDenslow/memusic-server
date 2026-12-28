@@ -9,7 +9,7 @@ struct SongFinder {
     let searches: Searches
     let auth: Auth
 
-    /// "artist title" first. Some sources block some names (a search with "deftones" in it can come back empty), so
+    /// "artist title" first. A source may find nothing under some artists' names, however they're spelled there, so
     /// then the title alone, then title and album: without the artist in the words, a match must show the artist in
     /// its folder or file names. Title and length must agree either way; the quality preset picks among the rest.
     ///
@@ -41,7 +41,7 @@ struct SongFinder {
             results = await searches.results(results.id) ?? results
         }
         let fits = results.candidates.enumerated().filter { _, c in
-            guard c.kind == .song, !c.flags.contains(.tooSmall), !(own && searches.owned.contains(c.source)) else { return false }
+            guard c.kind == .song, !c.flags.contains(.tooSmall), !(own && searches.isOwners(c)) else { return false }
             guard Self.takes(c, lower: lower) else { return false }
             let title = comparable(c.title)
             guard title.contains(wanted) || wanted.contains(title), title.count >= wanted.count / 2 else { return false }

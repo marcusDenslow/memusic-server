@@ -31,9 +31,10 @@ public actor Notifier {
                    tags: ["musical_note"])
     }
 
-    func failed(_ job: Job, reason: String) async {
+    /// `reason`: what our own check found. What a source said about it stays in the request's log: this goes through ntfy.
+    func failed(_ job: Job, reason: String?) async {
         guard job.importID == nil else { return }
-        await send(to: job.user, title: "Couldn't get \(job.candidate.title)", message: reason, tags: ["warning"])
+        await send(to: job.user, title: "Couldn't get \(job.candidate.title)", message: reason ?? "It didn't work out.", tags: ["warning"])
     }
 
     /// Someone on the Wi-Fi asking to join (MEMUSIC_JOIN=ask): to the owner, who lets them in from the app or the

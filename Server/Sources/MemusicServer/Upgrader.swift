@@ -121,7 +121,7 @@ public actor Upgrader {
 
     // MARK: Matching
 
-    /// "artist album" first, then the album's name alone (some sources block some names), where the artist then has
+    /// "artist album" first, then the album's name alone (a source may find nothing under some artists' names), where the artist then has
     /// to show in the result itself.
     private func match(_ album: UpgradeWanted, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
         if let seconds = album.seconds {
@@ -140,7 +140,7 @@ public actor Upgrader {
                 try? await Task.sleep(for: .milliseconds(800))
                 results = await searches.results(results.id) ?? results
             }
-            let fits = results.candidates.enumerated().filter { Self.fits($0.element, album) && !(own && searches.owned.contains($0.element.source)) }
+            let fits = results.candidates.enumerated().filter { Self.fits($0.element, album) && !(own && searches.isOwners($0.element)) }
             guard let best = fits.min(by: {
                 Importer.rank($0.element, quality) * 1000 + $0.offset < Importer.rank($1.element, quality) * 1000 + $1.offset
             }) else { continue }

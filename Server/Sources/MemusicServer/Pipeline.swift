@@ -1307,7 +1307,7 @@ public actor Pipeline {
             log("job \(id): \(reason). Giving up")
             let job = records[i].job
             // Someone pressing ▶ is in the app, watching it.
-            if job.stream != true { Task { await notifier.failed(job, reason: reason) } }
+            if job.stream != true { Task { await notifier.failed(job, reason: rejected ? reason : nil) } }
         }
         saveSoon()
     }

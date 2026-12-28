@@ -16,12 +16,14 @@ public actor Searches {
 
     private var sessions: [String: Session] = [:]
     private let sources: [any Source]
-    /// Sources that are somebody's own music already: the owner's folder.
-    nonisolated let owned: Set<String>
 
-    public init(sources: [any Source]) {
-        self.sources = sources
-        owned = Set(sources.filter { !$0.archivesDeliveries }.map(\.id))
+    public init(sources: [any Source]) { self.sources = sources }
+
+    /// Whether it's the server owner's own already: in their folder, or in another library of theirs that a plugin looks in. Asked
+    /// each time, as a plugin only says what it is once it has been reached. One that finds new music too says so on each result
+    /// (`Candidate.keep`).
+    nonisolated func isOwners(_ candidate: Candidate) -> Bool {
+        candidate.keep != true && sources.first { $0.id == candidate.source }?.archivesDeliveries == false
     }
 
     public func start(_ query: String) -> SearchResults {
@@ -48,14 +50,14 @@ public actor Searches {
         for session in sessions.values {
             for source in sources {
                 guard let offer = session.results[source.id]?.offers.first(where: { $0.candidate.id == candidateID }) else { continue }
-                if own, owned.contains(source.id) { return nil }
-                var alternates = await source.alternatives(to: offer)
+                if own, isOwners(offer.candidate) { return nil }
+                var alternates = await source.alternatives(to: offer).filter { !(own && isOwners($0.candidate)) }
                 let lossless = offer.candidate.bitrate == nil
-                var lower = wantsLower && lossless ? await source.lower(than: offer) : []
+                var lower = wantsLower && lossless ? await source.lower(than: offer).filter { !(own && isOwners($0.candidate)) } : []
                 let wanted = comparable(offer.candidate.title)
-                for other in sources where other.id != source.id && !(own && owned.contains(other.id)) {
+                for other in sources where other.id != source.id {
                     let same = (session.results[other.id]?.offers ?? []).filter {
-                        $0.candidate.kind == offer.candidate.kind && comparable($0.candidate.title) == wanted
+                        !(own && isOwners($0.candidate)) && $0.candidate.kind == offer.candidate.kind && comparable($0.candidate.title) == wanted
                             && abs($0.candidate.files - offer.candidate.files) <= 1 && !$0.candidate.flags.contains(.tooSmall)
                     }
                     alternates += same.filter { $0.candidate.bitrate == nil || !lossless } // lossless stays lossless

@@ -58,6 +58,11 @@ public final class RemoteSource: Source, @unchecked Sendable {
                 var started: String?
                 var failure: Error?
                 do {
+                    // What it is decides whose music it finds (`Searches.isOwners`), and it may have been away when the server started.
+                    if self.lock.withLock({ self.described == nil }) {
+                        let description: PluginAPI.Description = try await self.get("v1/plugin")
+                        self.lock.withLock { self.described = description }
+                    }
                     let reply: PluginAPI.Started = try await self.post("v1/searches", PluginAPI.SearchRequest(query: query, requester: requester))
                     started = reply.id
                     var version = 0

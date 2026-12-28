@@ -146,7 +146,10 @@ public enum MemusicServer {
         @Sendable func marked(_ results: SearchResults, for user: String) async -> SearchResults {
             let owners = await auth.isOwner(user), theirs = owners || social.keeping.everyone
             var results = results
-            for i in results.candidates.indices where searches.owned.contains(results.candidates[i].source) { results.candidates[i].keep = theirs }
+            for i in results.candidates.indices {
+                let owned = searches.isOwners(results.candidates[i])
+                results.candidates[i].keep = owned ? theirs : nil
+            }
             return results
         }
 
@@ -504,7 +507,8 @@ public enum MemusicServer {
         }
         api.get("imports") { request, _ -> [ImportStatus] in await importer.list(for: try await who(request).viewer) }
         api.post("imports/:id/retry") { request, context -> ImportStatus in
-            guard let status = await importer.retry(try context.parameters.require("id"), for: try await who(request).viewer) else {
+            let caller = try await who(request)
+            guard let status = await importer.retry(try context.parameters.require("id"), for: caller.viewer, own: await notTheOwners(request, caller.user)) else {
                 throw HTTPError(.conflict, message: "That import is still running.")
             }
             return status

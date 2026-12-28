@@ -246,7 +246,8 @@ public actor Importer {
     }
 
     /// Searches the songs nobody had again (after a pause, a source can answer differently).
-    func retry(_ id: String, for viewer: String?) -> ImportStatus? {
+    /// `own`: as for a new one. What was allowed when it was made may not be any more.
+    func retry(_ id: String, for viewer: String?, own: Bool = false) -> ImportStatus? {
         guard let i = records.firstIndex(where: { $0.status.id == id && visible($0, to: viewer) }), records[i].status.done
         else { return nil }
         let missing = Set(records[i].status.notFound)
@@ -254,6 +255,7 @@ public actor Importer {
         if records[i].status.songs == nil { records[i].status.songs = Self.songs(records[i]) }
         records[i].retry = records[i].tracks.indices.filter { missing.contains("\(records[i].tracks[$0].artist) – \(records[i].tracks[$0].title)") }
         for n in records[i].retry ?? [] { setSong(id, n, "waiting", attempt: 2) }
+        records[i].own = own ? true : nil
         records[i].status.retryTotal = records[i].retry?.count
         records[i].status.retrySearched = 0
         records[i].status.notFound = []

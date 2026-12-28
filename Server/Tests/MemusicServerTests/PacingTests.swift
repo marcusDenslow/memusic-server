@@ -113,7 +113,8 @@ import Testing
 
     @Test func copiesThatComeInAreChecked() async throws {
         try await Self.run((1 ... 8).map { ["done\($0)"] }, pacing: .init()) { pipeline, _ in
-            try await Self.until(15) { await pipeline.jobs(for: nil).allSatisfy { $0.state == .rejected } }
+            // Eight checks at once, beside every other test: a small machine has needed 17 seconds.
+            try await Self.until(60) { await pipeline.jobs(for: nil).allSatisfy { $0.state == .rejected } }
             let jobs = await pipeline.jobs(for: nil)
             #expect(jobs.count == 8 && jobs.allSatisfy { $0.state == .rejected }, "\(jobs.map { ($0.state, $0.reason, $0.checks?.count) })")
         }

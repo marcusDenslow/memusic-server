@@ -358,7 +358,7 @@ struct Making: Sendable {
 
     /// Every few minutes: songs that were only for a jam, or for listening along, once that's over.
     func clearPassing() async {
-        for name in await social.everyone() where !(await air.isHearing(name)) { await lending.clearPassing(for: name) }
+        for name in await social.everyone() { await lending.clearPassing(for: name, hearing: await air.hearing(name)) }
     }
 
     /// `POST /v1/social/lend`. To whoever takes songs, is in a playlist with them, or hears the same thing right now.
@@ -375,7 +375,9 @@ struct Making: Sendable {
         // One without a name keeps its place.
         let songs = body.songs.prefix(Lending.limits.songs).map { Together.clean($0) }, named = songs.compactMap { $0 }
         let passing = body.passing == true
-        var lent = await lending.lend(named, to: to, from: user, passing: passing, exact: passing && body.exact == true)[...]
+        var hearing: [String: Hearing] = [:]
+        if passing { for name in to { hearing[name] = await air.hearing(name, with: user) } }
+        var lent = await lending.lend(named, to: to, from: user, passing: passing, hearing: hearing, exact: passing && body.exact == true)[...]
         // Some may have been there all along, only out of sight.
         await air.heard(more: to)
         let all = songs.map { $0 == nil ? nil : lent.popFirst() }
