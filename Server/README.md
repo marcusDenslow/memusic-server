@@ -25,7 +25,9 @@ responsibility as the server's owner. Downloading commercial music without permi
 - Whatever the plugins you choose need (each plugin's README says).
 - A way for the phone to reach the machine. At home the LAN works. Away from home, put both on
   [Tailscale](https://tailscale.com) (or Headscale), which is what this guide assumes.
-- The meMusic app on your iPhone.
+- Homespun (the app, formerly meMusic) on your iPhone.
+
+New to Docker, or want it slower? The same steps with everything explained: [memusic.pages.dev/setup](https://memusic.pages.dev/setup).
 
 ## Install
 
@@ -63,8 +65,8 @@ log (`docker compose logs <name>`) says more.
 docker compose exec memusic memusic pair
 ```
 
-On the phone, tap your picture, then the gear for Settings, then **Pair with a server**. Enter the address and the
-six-digit code. You can also send yourself the `memusic://pair?…` link it prints and open it on the phone, which
+On the phone: your picture, the gear for Settings, then **Servers → Add a server → meMusic Server**. Scan the QR code the
+command drew, or type the address and the six-digit code. You can also send yourself the `memusic://pair?…` link it prints and open it on the phone, which
 fills both in. A code works once, for ten minutes.
 
 **5. Get music.** A ↓ button now sits next to the ♥ on Home, and searching your own library offers
@@ -255,25 +257,11 @@ What this exposes: without a token, only the server's name and version and the p
 wrong codes are logged with the address). Everything else needs a token, and a token only reaches its own user's
 requests. Remove someone with `memusic devices --unpair "<name>" --user <user>`, which takes effect at once.
 
-### Importing from Spotify
+### Bringing playlists over
 
-Optional. Spotify only lets an app read playlists for people its maker has added, so every server has a Spotify app of its
-own, made by its owner. It's free, but your Spotify account needs Premium. To set it up:
-
-1. Log in at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and create an app. Any name and
-   description will do.
-2. As its Redirect URI, add exactly `memusic://spotify-callback`. Under the APIs you'll use, tick Web API. Save.
-3. Copy the app's Client ID. The client secret isn't needed: don't paste it anywhere.
-4. `./setup.sh`, paste the ID at "Spotify Client ID" (Enter keeps your other answers), then `docker compose up -d`.
-5. For everyone else who'll import: open the app in the dashboard, go to User Management, and add their name and the email
-   of their Spotify account. You don't have to add yourself. Spotify allows five people besides you.
-6. In the iPhone app: Get Music, Import from Spotify, Connect Spotify. Everyone signs in with their own account.
-
-What works: playlists you made or collaborate on, and Liked Songs. Spotify keeps ones you only follow, like Discover Weekly,
-off limits: copy their songs into a playlist of your own first.
-
-If somebody can log in but then reads "Spotify won't let this account in yet", their email isn't under User Management, or
-isn't the one their Spotify account uses (it's on their account page at spotify.com/account).
+Nothing to set up on the server. In the app, Get Music → **Bring a playlist** takes a CSV file with a song and an artist on each
+line, whatever made it (the first line names the columns, like Title, Artist and Album), or a .zip with several. The app only reads
+the names; the server looks for the songs in its sources, and lists the ones it can't find.
 
 ## The command line
 
@@ -282,7 +270,7 @@ Everything the app does, from a terminal on the server:
 ```bash
 alias memusic='docker compose -f /path/to/memusic/Server/compose.yml exec memusic memusic'
 
-memusic search heaven or las vegas    # ranked results; they re-rank as people answer
+memusic search goldberg variations    # ranked results; they re-rank as people answer
 memusic get 1 --wait                  # request result 1 and follow it until it's ready
 memusic jobs                          # every request and where it's at
 memusic jobs <job>                    # one request's whole story, step by step
@@ -342,6 +330,19 @@ open notification app; the server has no way to Apple's push service of its own)
 in `.env` works too (`https://ntfy.sh/<a long random name>`, or a topic on your own ntfy). The songs of a playlist
 import don't notify one by one.
 
+## When something doesn't work
+
+| What you see | What to do |
+|---|---|
+| The phone can't reach the server | Open `http://<address>:8484/v1/info` in Safari on the phone. A line of text with the server's name: the address is right, so pair again. Nothing: wrong address, another network (or Tailscale is off on the phone), or a firewall on the server that doesn't let 8484 in |
+| "Wrong code" | Codes work once, for ten minutes: run `memusic pair` again. After five wrong ones in a minute, wait a minute |
+| `status` shows ✗ at your music folder | `LIBRARY_DIR` in `.env` has to be a full path on the server that Docker may read. Run `./setup.sh` again. On a Mac, allow the folder in Docker's own settings |
+| `status` finds 0 albums | The files need tags, and to be music the iPhone can play |
+| The first build stops, or says `Killed` | Out of memory: close other things or add swap, then run the same command again |
+| `port is already allocated` | Something else uses 8484: stop it, or change the first 8484 in `compose.yml` and in `MEMUSIC_URLS` |
+| Everything's on, nothing's found | Only a music folder is built in: a search finds what's in it |
+| Something else | `docker compose logs --tail 100 memusic` says what the server did last. Leave out addresses and codes when you post it in an [issue](https://github.com/marcusDenslow/memusic-server/issues) |
+
 ## Where things are
 
 | Path | What |
@@ -381,10 +382,10 @@ It's AGPL-3.0: whoever uses a server you've changed has to be able to get your v
 they can reach (a public fork will do) and set `MEMUSIC_SOURCE_URL='https://…'` in `.env`. The app links to it in
 Settings → Servers, and so does the invite page. Unchanged, it links to this repository by itself.
 
-## The song check (recommended)
+## The song check (optional)
 
 The spectrum check proves a file is really lossless; it can't tell that a folder called "Artist - Album" holds that
-album. With an AcoustID key the server also listens: each track's first two minutes are fingerprinted (Chromaprint's
+album. With two AcoustID keys of yours the server also listens: each track's first two minutes are fingerprinted (Chromaprint's
 `fpcalc`, in the image) and looked up in [AcoustID](https://acoustid.org), the open database behind MusicBrainz Picard.
 What it hears is held up against the file's tags:
 
@@ -397,13 +398,21 @@ What it hears is held up against the file's tags:
 
 The app's Show what's happening says what each track sounded like. To turn it on:
 
-1. Sign in at [acoustid.org/login](https://acoustid.org/login) (a MusicBrainz or Google account; it's free).
-2. Copy your API key from [acoustid.org/api-key](https://acoustid.org/api-key).
-3. `./setup.sh`, paste it at "AcoustID API key", then `docker compose up -d`.
-4. `docker compose exec memusic memusic status` shows `✓ Song check: on`.
+```bash
+./setup.sh --song-check
+docker compose up -d
+docker compose exec memusic memusic status      # ✓ Song check: on
+```
 
-From 1 January 2027 AcoustID wants that key with every lookup; without it the check stays off. AcoustID is free for
-non-commercial use and asks for at most 3 lookups a second, which the server keeps to.
+It asks for the two keys, says where to get them, tries them, and leaves your other settings alone:
+
+1. An application key: sign in at [acoustid.org/login](https://acoustid.org/login) (a MusicBrainz or Google account), then
+   [acoustid.org/new-application](https://acoustid.org/new-application). Any name will do.
+2. Your own key: [acoustid.org/api-key](https://acoustid.org/api-key).
+
+No keys come with the server: AcoustID is free for non-commercial use, and whether yours is, only you can say. It asks for
+at most 3 lookups a second, which the server keeps to. Had only the second key, from before? The check is off until the first
+one is there too.
 
 ## Lower quality, for who wants it
 
@@ -430,8 +439,6 @@ request, and its delivery tells the phone which album it replaces, so the phone 
 | Source | What it does | Set up with |
 |---|---|---|
 | Your music folder (built in) | Searches the tags of music you already have; fetching copies it (hard-links when it can), the originals are never moved; nothing is archived twice | `setup.sh` → 1 (`LIBRARY_DIR`, mounted read-only) |
-| Lidarr (`Plugins/lidarr`) | The albums your Lidarr has, at once; any other it adds, searches for with your indexers, follows through its queue and hands over once imported | `setup.sh` → Lidarr: its address, API key and music folder |
-| Soulseek (`Plugins/soulseek`) | Searches and fetches through slskd | `setup.sh` → Soulseek |
 | A plugin | Whatever it does: the server only knows the plugin protocol | `setup.sh` lists the plugins it finds |
 
 Everything after the files arrive is the same for every source: the check, retrying another copy (from any source)
@@ -468,8 +475,7 @@ Depend on this package's `MemusicPluginKit` product only, never the server. An `
 phone sees) plus a private payload only your plugin reads. `fetch` writes into a folder under the server's music
 folder, so mount `./data/music` at `/music` in the plugin's container, as the server does. The wire protocol (long
 polls, events, cancelling) is in `PluginAPI.swift`; `RemoteSource` is the server's side of it. `MEMUSIC_PLUGIN_KEY`
-(made by `setup.sh`) is sent with every call. `Plugins/lidarr` is a small, complete example (its README, and a stand-in
-Lidarr in `Tests/e2e` to test against). Natural ones to write: Navidrome/Subsonic (`search3` + `download`), a Bandcamp
+(made by `setup.sh`) is sent with every call. No plugins come with this repository. Natural ones to write: Navidrome/Subsonic (`search3` + `download`), a Bandcamp
 collection.
 
 ## App Review / demo servers

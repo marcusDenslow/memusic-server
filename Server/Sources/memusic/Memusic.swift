@@ -396,7 +396,7 @@ struct Search: AsyncParsableCommand {
     func run() async throws {
         let client = try connection.client
         let query = words.joined(separator: " ")
-        guard !query.isEmpty else { throw ValidationError("Say what to search for: memusic search heaven or las vegas") }
+        guard !query.isEmpty else { throw ValidationError("Say what to search for: memusic search goldberg variations") }
         var results: SearchResults = try await client.post("v1/searches", SearchRequest(query: query))
         let interactive = isatty(STDOUT_FILENO) != 0
         while !results.done {

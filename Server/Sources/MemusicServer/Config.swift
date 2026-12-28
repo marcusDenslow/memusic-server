@@ -21,9 +21,9 @@ import Foundation
 ///     MEMUSIC_PLUGINS       source plugins, comma-separated <id>=<url>: "bandcamp=http://memusic-bandcamp:8485"
 ///     MEMUSIC_PLUGIN_<ID>   the same, one per variable (what a plugin's compose file sets): MEMUSIC_PLUGIN_BANDCAMP=http://…
 ///     MEMUSIC_PLUGIN_KEY    shared with the plugins; every call to them carries it
-///     MEMUSIC_ACOUSTID_KEY  your AcoustID API key (acoustid.org/api-key): checks each downloaded song is the song it
-///                           says it is, by its sound (SongCheck). Needed from 2027; unset = no song check then
-///     MEMUSIC_ACOUSTID_APP  the application's AcoustID key, when it isn't built in (SongCheck.builtInAppKey)
+///     MEMUSIC_ACOUSTID_APP  your AcoustID application key (acoustid.org/new-application) and
+///     MEMUSIC_ACOUSTID_KEY  your own one (acoustid.org/api-key): checks each downloaded song is the song it says it is,
+///                           by its sound (SongCheck). `./setup.sh --song-check` asks for both; without them it's off
 ///     MEMUSIC_JOIN          may a phone on the server's own Wi-Fi make itself a user (Joins)? off (default), ask (the
 ///                           owner lets each one in), open (in at once; only with MEMUSIC_PUBLIC=1, else it's ask)
 ///     MEMUSIC_JOIN_PRIORITY the priority people who joined get: -1 (the owner has 10, invited people 0)
@@ -53,7 +53,7 @@ public struct ServerConfig: Sendable {
     public var siteURL: String?
     /// MEMUSIC_SOURCE_URL: where this server's code is.
     public var sourceURL: String = ServerConfig.originalSource
-    /// The application's AcoustID key (built in, or MEMUSIC_ACOUSTID_APP) and the owner's own (MEMUSIC_ACOUSTID_KEY).
+    /// The owner's two AcoustID keys: for the application (MEMUSIC_ACOUSTID_APP) and for them (MEMUSIC_ACOUSTID_KEY).
     public var acoustIDApp: String?
     public var acoustIDUser: String?
     /// MEMUSIC_ACOUSTID_URL: AcoustID's lookup address, for a mirror or a test; normally unset.
@@ -114,8 +114,7 @@ public struct ServerConfig: Sendable {
             siteURL: env["MEMUSIC_SITE_URL"].flatMap { $0.hasPrefix("https://") ? $0 : nil },
             sourceURL: env["MEMUSIC_SOURCE_URL"].map { $0.trimmingCharacters(in: .whitespaces) }
                 .flatMap { $0.hasPrefix("https://") || $0.hasPrefix("http://") ? $0 : nil } ?? originalSource,
-            acoustIDApp: (env["MEMUSIC_ACOUSTID_APP"].flatMap { $0.isEmpty ? nil : $0 } ?? SongCheck.builtInAppKey)
-                .trimmingCharacters(in: .whitespaces).nilIfEmpty,
+            acoustIDApp: env["MEMUSIC_ACOUSTID_APP"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
             acoustIDUser: env["MEMUSIC_ACOUSTID_KEY"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
             acoustIDURL: env["MEMUSIC_ACOUSTID_URL"].flatMap { $0.hasPrefix("http") ? URL(string: $0) : nil },
             join: env["MEMUSIC_JOIN"].flatMap { JoinMode(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) } ?? .off,

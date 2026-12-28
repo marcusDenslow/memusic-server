@@ -15,24 +15,17 @@ import MeMusicCore
 ///     different  someone else's song altogether. Counts against the copy (see `rejects`)
 ///     unknown    AcoustID doesn't know the sound, or couldn't be asked. Never counts against anything
 ///
-/// Needs an AcoustID key and `fpcalc` (in the Docker image). Without either it's off, and the request's story says so
-/// once. AcoustID is free for open-source, non-commercial use; it asks for at most 3 lookups a second.
+/// Off until the server's owner adds two free AcoustID keys of their own (`./setup.sh --song-check`): one for the
+/// application, one for them. None come with the server: AcoustID is free for non-commercial use, which is each owner's
+/// to answer for. It also needs `fpcalc` (in the Docker image). It asks for at most 3 lookups a second.
 public actor SongCheck {
-    /// The meMusic Server application's AcoustID key (registered by the project at acoustid.org/new-application; an
-    /// application key ships with the application, as Picard's and beets' do). MEMUSIC_ACOUSTID_APP overrides it, for
-    /// a fork with its own. Each server still needs its owner's own key (MEMUSIC_ACOUSTID_KEY).
-    public static let builtInAppKey = "C09SN3NfCy"
-
     /// Why it's off, in a line for logs, `memusic status` and the request's story. nil when it's on.
     public static func unavailable(_ config: ServerConfig) -> String? {
-        if config.acoustIDApp == nil { return "no AcoustID application key (MEMUSIC_ACOUSTID_APP)" }
-        if config.acoustIDUser == nil, Date() >= Self.userKeyRequired { return "no AcoustID key (run setup.sh and paste yours)" }
+        // Both, always: from 1 January 2027 AcoustID turns lookups without the owner's down.
+        if config.acoustIDApp == nil || config.acoustIDUser == nil { return "no AcoustID keys (./setup.sh --song-check on the server adds them)" }
         if !Fingerprint.available { return "fpcalc (Chromaprint) isn't installed" }
         return nil
     }
-
-    /// From 1 January 2027 AcoustID wants a user key with every lookup, as well as the application's.
-    static let userKeyRequired = Date(timeIntervalSince1970: 1_798_761_600)
 
     public static func make(_ config: ServerConfig) -> SongCheck? {
         guard unavailable(config) == nil, let app = config.acoustIDApp else { return nil }

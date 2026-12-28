@@ -5,11 +5,18 @@
 #
 #   ./setup.sh          ask everything, current answers as defaults
 #   ./setup.sh --keep   ask nothing: rewrite .env from the current answers (after an update)
+#   ./setup.sh --song-check   ask only for the song check's two AcoustID keys, and try them
 set -euo pipefail
 cd "$(dirname "$0")"
 
-keep=""
+keep="" song=""
 [ "${1:-}" = "--keep" ] && keep=1
+if [ "${1:-}" = "--song-check" ]; then
+	[ -s .env ] || { echo "Run ./setup.sh first."; exit 1; }
+	keep=1 song=1
+	# What it goes through without asking isn't worth reading here.
+	exec 3>&1 >/dev/null
+fi
 
 touch .env && chmod 600 .env
 # Values are single-quoted in .env, so Compose takes them literally (a $ in a password stays a $).
@@ -24,7 +31,7 @@ ask() { # ask VAR "Question" default [secret]
 }
 random() { head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c "${1:-48}"; }
 plugin_env="$(mktemp)"
-trap 'rm -f "$plugin_env"' EXIT
+trap 'rm -f "$plugin_env"; [ -z "$song" ] || [ "$song" = asked ] || echo "Something in the current settings is missing. Run ./setup.sh first." >&2' EXIT
 put() { # put VAR value: a plugin's setting, written to .env
 	case "$2" in *"'"*) echo "Sorry, a ' can't go in .env ($1). Pick another." >&2; return 1 ;; esac
 	printf "%s='%s'\n" "$1" "$2" >> "$plugin_env"
@@ -173,40 +180,71 @@ lan="$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(en|eth|wl)/ {print $4}' | c
 [ -n "$lan" ] || lan="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
 [ -n "$lan" ] && guess="${guess:+$guess,}http://$lan:8484"
 existing="$(get MEMUSIC_URLS)"
-urls="$(ask MEMUSIC_URLS "Addresses for the phone, comma-separated" "${existing:-$guess}")"
+suggest="${existing:-$guess}"
+# Tailscale put on since the last time: its address isn't among the answers yet.
+if [ -n "$existing" ] && [ -n "$ts" ] && ! printf '%s' "$existing" | tr ',' '\n' | grep -qxF "http://$ts:8484"; then
+	suggest="http://$ts:8484,$existing"
+fi
+if [ -n "$keep" ]; then
+	urls="${existing:-$guess}"
+else
+	read -rp "Addresses for the phone, comma-separated [$suggest]: " urls
+	urls="${urls:-$suggest}"
+fi
 if [ -n "$public_url" ]; then
 	urls="$public_url,$(printf '%s' "$urls" | tr ',' '\n' | grep -vx "$public_url" | paste -sd, -)"
 	urls="${urls%,}"
 fi
 
-echo
-echo "Spotify import (optional): lets the meMusic app import Spotify playlists. Create an app at"
-echo "developer.spotify.com/dashboard (any name), add the Redirect URI  memusic://spotify-callback  and choose"
-echo "Web API, then paste its Client ID here (not the secret). Your Spotify account needs Premium. Anyone else who'll"
-echo "import: add their Spotify email under User Management, up to 5 people. Leave empty to skip."
-spotify="$(ask MEMUSIC_SPOTIFY_CLIENT_ID "Spotify Client ID" "")"
+# Only for the old login of the sideloaded app: not asked for any more, kept if it was set. Playlists come from a file.
+spotify="$(get MEMUSIC_SPOTIFY_CLIENT_ID)"
 
-echo
-echo "Song check (recommended): listens to each download and looks its sound up in AcoustID, so an album that"
-echo "isn't what its folder says gets thrown out like a fake. Free: sign in at acoustid.org/login (a MusicBrainz"
-echo "or Google account), then copy the key from acoustid.org/api-key. Leave empty to skip."
-acoustid="$(ask MEMUSIC_ACOUSTID_KEY "AcoustID API key" "")"
+# The song check: off until the owner adds two free AcoustID keys of their own (./setup.sh --song-check).
+acoustid="$(get MEMUSIC_ACOUSTID_KEY)"
 acoustid_app="$(get MEMUSIC_ACOUSTID_APP)"
-# AcoustID also wants the application's own key. Built into the server once the project has one; until then, a free
-# one of your own: acoustid.org/new-application.
-if [ -n "$acoustid" ] && grep -q 'builtInAppKey = ""' Sources/MemusicServer/SongCheck.swift 2>/dev/null; then
-	echo "This server has no AcoustID application key built in yet. Register one (free, a minute): acoustid.org/new-application,"
-	echo "name it meMusic Server, then paste the API key it shows."
-	acoustid_app="$(ask MEMUSIC_ACOUSTID_APP "AcoustID application key" "")"
-fi
-song_check="off (run ./setup.sh again with an AcoustID key to turn it on)"
-if [ -n "$acoustid" ]; then
-	if [ -n "$acoustid_app" ] || ! grep -q 'builtInAppKey = ""' Sources/MemusicServer/SongCheck.swift 2>/dev/null; then
-		song_check="on"
-	else
-		song_check="off until it has an application key (run ./setup.sh again)"
+acoustid_says() { # acoustid_says APPKEY [OWNKEY]: ok, wrong, or nothing when it can't be reached
+	local answer own=()
+	[ -n "${2:-}" ] && own=(-H "Acoustid-User-Key: $2")
+	answer="$(curl -s -m 15 https://api.acoustid.org/v2/lookup -H "Acoustid-App-Key: $1" ${own[@]+"${own[@]}"} -d 'duration=1&fingerprint=x' || true)"
+	# It looks at the keys first: once those are right, what it minds is the fingerprint.
+	case "$answer" in *"invalid fingerprint"*) echo ok ;; *"API key"* | *'"client"'*) echo wrong ;; esac
+}
+ask_key() { # ask_key "Question" current
+	local reply
+	read -rp "$1 [${2:-empty: leave it off}]: " reply
+	printf '%s' "${reply:-$2}" | tr -cd '[:alnum:]_-'
+}
+if [ -n "$song" ]; then
+	exec >&3
+	song=asked
+	echo "The song check listens to each download and looks its sound up in AcoustID, so an album that isn't what its"
+	echo "folder says gets thrown out like a fake. It takes two keys, both free for your own, non-commercial use."
+	echo
+	echo "1. Sign in at https://acoustid.org/login and open https://acoustid.org/new-application"
+	echo "   Any name and version will do, like my music server, 1.0. It shows an API key."
+	while :; do
+		acoustid_app="$(ask_key "Application key" "$acoustid_app")"
+		[ -n "$acoustid_app" ] || break
+		[ "$(acoustid_says "$acoustid_app")" = wrong ] || break
+		echo "   AcoustID doesn't know that one. Copy it again, from https://acoustid.org/my-applications"
+		acoustid_app=""
+	done
+	if [ -n "$acoustid_app" ]; then
+		echo
+		echo "2. Open https://acoustid.org/api-key. That's the other one: yours, not the application's."
+		while :; do
+			acoustid="$(ask_key "Your own key" "$acoustid")"
+			[ -n "$acoustid" ] || break
+			said="$(acoustid_says "$acoustid_app" "$acoustid")"
+			[ "$said" = wrong ] || break
+			echo "   AcoustID doesn't know that one. Copy it again."
+			acoustid=""
+		done
+		[ -z "$acoustid" ] || [ "${said:-}" = ok ] || echo "   Couldn't reach AcoustID to try them. Saved; the server's log says so if they're wrong."
 	fi
 fi
+song_check="off (optional: ./setup.sh --song-check)"
+[ -n "$acoustid" ] && [ -n "$acoustid_app" ] && song_check="on"
 
 plugin_key="$(get MEMUSIC_PLUGIN_KEY)"
 [ -n "$plugin_key" ] || plugin_key="$(random 48)"
@@ -253,6 +291,10 @@ echo "Sources: ${library_dir:+your music folder}${library_dir:+${plugins_on:+, }
 echo "Song check: $song_check"
 [ -n "$public_url" ] && echo "From the internet: $public_url"
 echo "Joining from the Wi-Fi: $join"
+if [ -n "$song" ]; then
+	echo "Next: docker compose up -d"
+	exit
+fi
 echo "Next:"
 echo "  docker compose up -d --build        # the first build takes a few minutes"
 echo "  docker compose exec memusic memusic status"

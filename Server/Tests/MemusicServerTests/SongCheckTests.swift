@@ -8,6 +8,13 @@ import Testing
 struct SongCheckTests {
     typealias R = SongCheck.Recording
 
+    /// No key comes with the server: it's off until the owner has added both of theirs.
+    @Test func offWithoutBothKeys() {
+        for keys in [[:], ["MEMUSIC_ACOUSTID_APP": "a"], ["MEMUSIC_ACOUSTID_KEY": "b"], ["MEMUSIC_ACOUSTID_APP": " ", "MEMUSIC_ACOUSTID_KEY": "b"]] {
+            #expect(SongCheck.unavailable(ServerConfig.fromEnvironment(keys))?.contains("--song-check") == true)
+        }
+    }
+
     @Test func parsesAcoustIDsAnswer() {
         let ok = Data("""
         {"status": "ok", "results": [{"score": 0.97, "id": "9ff4", "recordings": [
