@@ -31,5 +31,6 @@ extension JamAnswer: @retroactive ResponseEncodable {}
 extension Parcel: @retroactive ResponseEncodable {}
 extension ParcelSent: @retroactive ResponseEncodable {}
 extension LendAnswer: @retroactive ResponseEncodable {}
+extension LendParts: @retroactive ResponseEncodable {}
 extension SocialNews: @retroactive ResponseEncodable {}
 extension Blend: @retroactive ResponseEncodable {}

@@ -19,6 +19,9 @@ struct Hearing: Codable, Hashable, Sendable {
 ///
 /// What was only lent for a jam, or for listening along (`LendRequest.passing`), goes minutes after that's over. It can't be
 /// sent on, and what was sent for good only to somebody who sees the friend it came from.
+///
+/// A phone sends each song once: what's here goes to everyone it's waited for by, and to whoever it's sent to later
+/// (`sentBefore`). In pieces (`LendParts`), so a connection that breaks costs one of them and not the song.
 actor Lending {
     struct Ticket: Codable {
         var id: String
@@ -58,7 +61,14 @@ actor Lending {
     private let catalog: Catalog
     private let now: @Sendable () -> Double
     private let store: JSONFile<[Ticket]>
-    private var tickets: [Ticket] { didSet { store.save(tickets) } }
+    private var tickets: [Ticket] {
+        didSet {
+            store.save(tickets)
+            for id in Set(oldValue.map(\.id)).subtracting(tickets.map(\.id)) where !joining.contains(id) { clear(id) }
+        }
+    }
+    /// Songs whose pieces are being put together.
+    private var joining = Set<String>()
 
     init(config: ServerConfig, social: Social, catalog: Catalog, now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }) {
         root = config.lent
@@ -78,7 +88,7 @@ actor Lending {
               exact: Bool = false) async -> [(ticket: String?, spare: Bool)] {
         let songs = Array(songs.prefix(Self.limits.songs)), sender = await social.viewer(for: user)
         let all = await catalog.found(songs, for: sender, together: passing)
-        var needing = songs.map { _ in [String]() }, spare = songs.map { _ in true }
+        var needing = songs.map { _ in [String]() }, spare = songs.map { _ in true }, before: [SongName: (file: URL, cover: URL?)]?
         for name in names where name != user {
             // What the sender sees of another friend's isn't for somebody who doesn't see that friend.
             let circle = await social.circle(of: name)
@@ -109,6 +119,13 @@ actor Lending {
                         has = true
                     }
                 }
+                // For somebody else, by then or since.
+                if before == nil { before = sentBefore(by: user) }
+                if let (file, cover) = before?[Self.bare(songs[i])],
+                   link(file, cover, to: name, called: songs[i], from: user, passing: passing ? Passing(hearing: Set([hearing[name]].compactMap { $0 })) : nil) {
+                    linked = true
+                    continue
+                }
                 needing[i].append(name)
                 if !has { spare[i] = false }
             }
@@ -129,6 +146,25 @@ actor Lending {
         }
         if open.count != tickets.count || open.map(\.passing) != tickets.map(\.passing) || open.map(\.hearing) != tickets.map(\.hearing) { tickets = open }
         return zip(out, spare).map { ($0, $0 != nil && $1) }
+    }
+
+    /// The song, whatever its id here.
+    private static func bare(_ song: SongName) -> SongName { SongName(title: song.title, artist: song.artist, album: song.album, seconds: song.seconds) }
+
+    /// What their phone has sent already, for whoever it was, and what's still here of that.
+    private func sentBefore(by user: String) -> [SongName: (file: URL, cover: URL?)] {
+        let fm = FileManager.default
+        var all: [SongName: (file: URL, cover: URL?)] = [:]
+        for person in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] {
+            for loan in (try? fm.contentsOfDirectory(at: person, includingPropertiesForKeys: nil)) ?? [] where loan.lastPathComponent.hasPrefix("k") {
+                guard (try? String(contentsOf: loan.appending(path: Self.origin), encoding: .utf8)) == user,
+                      let song = (try? Data(contentsOf: loan.appending(path: Self.called))).flatMap({ try? JSONDecoder().decode(SongName.self, from: $0) }) else { continue }
+                let files = (try? fm.contentsOfDirectory(at: loan, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+                guard let file = files.first(where: { Self.formats.contains($0.pathExtension.lowercased()) }) else { continue }
+                all[Self.bare(song)] = (file, files.first { $0.deletingPathExtension().lastPathComponent == "cover" })
+            }
+        }
+        return all
     }
 
     /// The same file in somebody's folder. By where it comes from, so lending it twice is lending it once.
@@ -197,6 +233,94 @@ actor Lending {
         return incoming.appending(path: UUID().uuidString)
     }
 
+    private func pieces(_ id: String, _ version: String) -> URL { root.appending(path: ".incoming/\(id)-\(version)") }
+
+    /// What's here of it, if it's this file it's being sent.
+    func parts(of id: String, _ version: String, from user: String) throws -> [LendParts.Part] {
+        guard tickets.contains(where: { $0.id == id && $0.from == user }) else { throw Refusal(.gone, "Nobody's waiting for that song any more.") }
+        return try parts(id, checked(version))
+    }
+
+    private func checked(_ version: String) throws -> String {
+        guard (1 ... 60).contains(version.count), version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { throw Refusal(.bad, "Which version of the song is this?") }
+        return version
+    }
+
+    private func parts(_ id: String, _ version: String) -> [LendParts.Part] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: pieces(id, version).path)) ?? []).compactMap { name in
+            let numbers = name.split(separator: "-").compactMap { Int64($0) }
+            return numbers.count == 2 && name == "\(numbers[0])-\(numbers[1])" ? LendParts.Part(at: numbers[0], bytes: numbers[1]) : nil
+        }.sorted { ($0.at, $1.bytes) < ($1.at, $0.bytes) }
+    }
+
+    /// The same as `expect`, for a piece of it.
+    func expect(_ id: String, from user: String, _ version: String, at: Int64, of: Int64) throws -> URL {
+        let temp = try expect(id, from: user), version = try checked(version)
+        guard of > 0, of <= Self.limits.bytes, (0 ..< of).contains(at) else { throw Refusal(.bad, "That isn't a part of a song.") }
+        // It has changed on the phone since: what's here of it is of no use.
+        clear(id, but: version)
+        return temp
+    }
+
+    /// A piece is here, whole. The song, once this makes it whole, and nil before.
+    func add(_ piece: URL, to id: String, _ version: String, at: Int64, of: Int64) async throws -> URL? {
+        let fm = FileManager.default, folder = pieces(id, version)
+        defer { try? fm.removeItem(at: piece) }
+        let bytes = (try? fm.attributesOfItem(atPath: piece.path)[.size] as? Int64) ?? 0
+        guard bytes >= LendParts.least || at + bytes == of, bytes > 0 else { throw Refusal(.bad, "That part of the song is too small.") }
+        guard tickets.contains(where: { $0.id == id }) else { throw Refusal(.gone, "Nobody's waiting for that song any more.") }
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let place = folder.appending(path: "\(at)-\(bytes)")
+            try? fm.removeItem(at: place)
+            try fm.moveItem(at: piece, to: place)
+        } catch {
+            log("lend: \(error.localizedDescription)")
+            throw Refusal(.full, "The server couldn't write the file.")
+        }
+        var there: Int64 = 0, all: [URL] = []
+        for part in parts(id, version) where part.at == there {
+            all.append(folder.appending(path: "\(part.at)-\(part.bytes)"))
+            there += part.bytes
+        }
+        guard there == of, joining.insert(id).inserted else { return nil }
+        let whole = root.appending(path: ".incoming/\(UUID().uuidString)"), files = all
+        let made = await Task.detached { () -> Bool in
+            do {
+                try Data().write(to: whole)
+                let out = try FileHandle(forWritingTo: whole)
+                defer { try? out.close() }
+                for file in files {
+                    let from = try FileHandle(forReadingFrom: file)
+                    defer { try? from.close() }
+                    while let chunk = try from.read(upToCount: 1 << 20), !chunk.isEmpty { try out.write(contentsOf: chunk) }
+                }
+                return true
+            } catch {
+                try? FileManager.default.removeItem(at: whole)
+                log("lend: \(error.localizedDescription)")
+                return false
+            }
+        }.value
+        guard made else {
+            joining.remove(id)
+            throw Refusal(.full, "The server couldn't write the file.")
+        }
+        return whole
+    }
+
+    /// Its pieces were put together, whatever became of that.
+    func joined(_ id: String) { joining.remove(id) }
+
+    /// Its pieces go, all but those of one version.
+    func clear(_ id: String, but version: String? = nil) {
+        if version == nil { joining.remove(id) }
+        let fm = FileManager.default, incoming = root.appending(path: ".incoming")
+        for name in (try? fm.contentsOfDirectory(atPath: incoming.path)) ?? [] where name.hasPrefix(id + "-") && name != version.map({ "\(id)-\($0)" }) {
+            try? fm.removeItem(at: incoming.appending(path: name))
+        }
+    }
+
     /// How much phones have sent for somebody that's still here. What's linked takes no room.
     private func held(for name: String) -> Int64 {
         let fm = FileManager.default, sent = ((try? fm.contentsOfDirectory(at: folder(name), includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix("k") }
@@ -211,9 +335,17 @@ actor Lending {
         try data.write(to: at, options: .atomic)
     }
 
-    /// The song is here, whole. It goes to everyone who needs it. Answers with them, its parcel, and how many of that are
-    /// still to come.
-    func take(_ file: URL, named name: String, for id: String, from user: String) async throws -> (to: [String], parcel: String?, coming: Int) {
+    struct Arrived {
+        var ticket: String
+        var to: [String]
+        var parcel: String?
+        /// How many songs of that are still to come.
+        var coming = 0
+    }
+
+    /// The song is here, whole. It goes to everyone who needs it, whichever ticket they wait with. Answers with those, the one it
+    /// came for first.
+    func take(_ file: URL, named name: String, for id: String, from user: String) async throws -> [Arrived] {
         let fm = FileManager.default
         defer { try? fm.removeItem(at: file) }
         let circle = await social.circle(of: user)
@@ -250,9 +382,23 @@ actor Lending {
             }
             await catalog.lentChanged(person)
         }
+        var done = [Arrived(ticket: id, to: ticket.to, parcel: ticket.parcel)]
+        for other in tickets where other.id != id && other.from == user && Self.bare(other.song) == Self.bare(ticket.song) {
+            let to = other.to.filter(circle.others.contains)
+            guard !to.isEmpty, to.allSatisfy({ person in
+                put(named, as: given, cover, in: folder(person).appending(path: other.id), called: other.song, from: user,
+                    passing: other.passing == true ? Passing(hearing: Set([other.hearing?[person]].compactMap { $0 })) : nil)
+            }) else { continue }
+            done.append(Arrived(ticket: other.id, to: to, parcel: other.parcel))
+        }
         try? fm.removeItem(at: picture)
-        tickets.removeAll { $0.id == id }
-        return (ticket.to, ticket.parcel, ticket.parcel.map(coming) ?? 0)
+        let gone = Set(done.map(\.ticket))
+        tickets.removeAll { gone.contains($0.id) }
+        for i in done.indices {
+            done[i].coming = done[i].parcel.map(coming) ?? 0
+            if i > 0 { for person in done[i].to { await catalog.lentChanged(person) } }
+        }
+        return done
     }
 
     /// It isn't coming: the phone hasn't got the file either.
@@ -333,7 +479,7 @@ actor Lending {
         }
         for person in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys)) ?? [] {
             let half = person.lastPathComponent == ".incoming"
-            for loan in (try? fm.contentsOfDirectory(at: person, includingPropertiesForKeys: keys)) ?? [] where old(loan, half ? 1 : Self.limits.days) { try? fm.removeItem(at: loan) }
+            for loan in (try? fm.contentsOfDirectory(at: person, includingPropertiesForKeys: keys)) ?? [] where old(loan, half ? 3 : Self.limits.days) { try? fm.removeItem(at: loan) }
         }
         let cutoff = now() - Self.limits.open * 86400
         if tickets.contains(where: { $0.made < cutoff }) { tickets.removeAll { $0.made < cutoff } }

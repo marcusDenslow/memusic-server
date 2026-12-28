@@ -1,4 +1,5 @@
 import Foundation
+import HTTPTypes
 import Hummingbird
 import HummingbirdTesting
 @testable import MemusicServer
@@ -965,6 +966,81 @@ import Testing
             #expect(try left() == 0)
             #expect(try await ola.status(.delete, path) == .noContent)
             #expect(try await owner.status(.get, path) == .notFound)
+        }
+    }
+
+    /// In pieces, in any order. A connection that breaks costs one of them.
+    @Test func aSongComesInPieces() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { _ = try await phone.send(.put, "social/settings", SocialSettings(on: true, gifts: true)) }
+            let file = w.root.appending(path: "New.wav")
+            try PlayNowTests.noise(file, seconds: 20, seed: 5)
+            let whole = try Data(contentsOf: file), size = 1 << 20, starts = Array(stride(from: 0, to: whole.count, by: size))
+            #expect(starts.count >= 3)
+            let answer = try JoinTests.decode(LendAnswer.self, try await ola.send(.post, "social/lend", LendRequest(to: ["owner"], songs: [Self.song("New")])))
+            let ticket = try #require(answer.tickets[0]), incoming = w.config.lent.appending(path: ".incoming")
+            func put(_ phone: Phone, _ at: Int, _ data: Data, v: String = "a-1") async throws -> TestResponse {
+                try await phone.client.execute(uri: "/v1/social/lend/\(ticket)/parts?name=New.wav&v=\(v)&at=\(at)&of=\(whole.count)", method: .put,
+                                               headers: JoinTests.bearer(phone.token), body: ByteBuffer(data: data))
+            }
+            func piece(_ at: Int) -> Data { whole[at ..< min(at + size, whole.count)] }
+            func there(_ v: String = "a-1") async throws -> [Int] { try await ola.get(LendParts.self, "social/lend/\(ticket)/parts?v=\(v)").have.map { Int($0.at) } }
+
+            #expect(try await put(kim, 0, piece(0)).status == .notFound)
+            #expect(try await kim.status(.get, "social/lend/\(ticket)/parts?v=a-1") == .notFound)
+            // Nowhere but in its own folder, and nothing that isn't a piece of it.
+            for v in ["", "..%2F..%2Fx", "a.b"] { #expect(try await put(ola, 0, piece(0), v: v).status == .badRequest) }
+            #expect(try await put(ola, whole.count, Data([1])).status == .badRequest)
+            #expect(try await put(ola, 0, Data([1])).status == .badRequest)
+            #expect(try await there().isEmpty)
+
+            // The last one first, one of them twice.
+            for at in starts.dropFirst().reversed() + [starts[1]] {
+                let said = try await put(ola, at, piece(at))
+                #expect(said.status == .noContent && said.headers[HTTPField.Name(LendParts.done)!] == nil)
+            }
+            #expect(try await there() == Array(starts.dropFirst()))
+            #expect(try await owner.get([FoundSong].self, "social/songs?q=New").isEmpty)
+            // Another file by now: what was here of the old one is of no use.
+            _ = try await put(ola, 0, piece(0), v: "b-2")
+            #expect(try await there().isEmpty)
+            #expect(try await there("b-2") == [0])
+            for at in starts.dropFirst() { _ = try await put(ola, at, piece(at), v: "b-2") }
+            #expect(try await ola.status(.get, "social/lend/\(ticket)/parts?v=b-2") == .notFound)
+            let track = try #require(try await owner.get([FoundSong].self, "social/songs?q=New").first?.track)
+            #expect(try await owner.send(.get, "catalog/tracks/\(track.id)").body == ByteBuffer(data: whole))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: incoming.path).isEmpty)
+        }
+    }
+
+    /// The same playlist to two friends: the phone sends each song once.
+    @Test func aSongIsSentOnce() async throws {
+        let w = try await Self.world()
+        try await Self.phones(w) { owner, ola, kim, _ async throws in
+            for phone in [owner, ola, kim] { _ = try await phone.send(.put, "social/settings", SocialSettings(on: true, gifts: true)) }
+            func pack(_ name: String, _ songs: [String]) async throws -> ParcelSent {
+                try JoinTests.decode(ParcelSent.self, try await ola.send(.post, "social/parcels", ParcelRequest(to: name, title: "Mix", album: false, songs: songs.map(Self.song))))
+            }
+            let first = try await pack("owner", ["New", "Newer"]), second = try await pack("Kim", ["New", "Newer"])
+            let one = try #require(first.tickets[0]), two = try #require(second.tickets[0]), new = try Self.file("New", w)
+            #expect(one != two)
+            let said = try await ola.client.execute(uri: "/v1/social/lend/\(one)?name=New.flac", method: .put, headers: JoinTests.bearer(ola.token), body: ByteBuffer(data: new))
+            #expect(said.status == .noContent && said.headers[HTTPField.Name(LendParts.done)!] == "\(one),\(two)")
+            for (phone, sent) in [(owner, first), (kim, second)] {
+                let got = try await phone.get(Parcel.self, "social/parcels/\(sent.id)")
+                #expect(got.songs.map { $0.track != nil } == [true, false] && got.coming == 1)
+                #expect(try await phone.send(.get, "catalog/tracks/\(try #require(got.songs[0].track?.id))").body == ByteBuffer(data: new))
+            }
+            // Sent again later, it's here already.
+            try FileManager.default.removeItem(at: w.config.lent.appending(path: Catalog.lentName("Kim")))
+            #expect(try await pack("Kim", ["New", "Newer"]).tickets.map { $0 != nil } == [false, true])
+            // For her whose phone it came from. Kim's would have to send her own.
+            let other = try #require(first.tickets[1])
+            #expect(try await ola.client.execute(uri: "/v1/social/lend/\(other)?name=Newer.flac", method: .put, headers: JoinTests.bearer(ola.token), body: ByteBuffer(data: try Self.file("Newer", w))).status == .noContent)
+            try FileManager.default.removeItem(at: w.config.lent.appending(path: Catalog.lentName("Kim")))
+            let kims = try JoinTests.decode(LendAnswer.self, try await kim.send(.post, "social/lend", LendRequest(to: ["Ola"], songs: [Self.song("Newer")])))
+            #expect(kims.tickets[0] != nil)
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import HTTPTypes
 import Hummingbird
 import NIOCore
 import MeMusicCore
@@ -182,7 +183,7 @@ public enum MemusicServer {
             info.source = config.sourceURL
             info.spotifyClientID = config.spotifyClientID
             // "owner": the owner's server page (/v1/owner/…). "join": joining is on, so there may be people asking.
-            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space", "lower", "stay", "devices", "own"] + (await joins.mode == .off ? [] : ["join"])
+            info.features = ["stream", "remove", "invite", "upgrade", "owner", "social", "together", "pictures", "jam", "lend", "names", "reports", "keeps", "steer", "reactions", "leave", "space", "lower", "stay", "devices", "own", "parts"] + (await joins.mode == .off ? [] : ["join"])
             info.songCheck = SongCheck.unavailable(config) ?? "on"
             if case let .user(name) = await auth.caller(request.bearer) { info.owner = await auth.isOwner(name) } else { info.owner = true }
             return info
@@ -861,12 +862,37 @@ public enum MemusicServer {
             let user = try await who(request).user
             return try await making.lend(try await request.decode(as: LendRequest.self, context: context), from: user)
         }
-        api.put("social/lend/:ticket") { request, context -> HTTPResponse.Status in
+        /// Which tickets a file was good for, for the phone that sent it.
+        @Sendable func took(_ done: [String]) -> Response {
+            var headers = HTTPFields()
+            if !done.isEmpty { headers[HTTPField.Name(LendParts.done)!] = done.prefix(100).joined(separator: ",") }
+            return Response(status: .noContent, headers: headers)
+        }
+        api.put("social/lend/:ticket") { request, context -> Response in
             let user = try await who(request).user, ticket = try context.parameters.require("ticket")
             let name = request.uri.queryParameters["name"].map(String.init) ?? "", temp = try await making.lending.expect(ticket, from: user)
             try await Upload.save(request, to: temp, most: Lending.limits.bytes, spare: Lending.limits.spare)
-            try await making.took(temp, named: name, for: ticket, from: user)
-            return .noContent
+            return took(try await making.took(temp, named: name, for: ticket, from: user))
+        }
+        api.get("social/lend/:ticket/parts") { request, context -> LendParts in
+            let user = try await who(request).user, version = request.uri.queryParameters["v"].map(String.init) ?? ""
+            return LendParts(have: try await making.lending.parts(of: try context.parameters.require("ticket"), version, from: user))
+        }
+        api.put("social/lend/:ticket/parts") { request, context -> Response in
+            let user = try await who(request).user, ticket = try context.parameters.require("ticket"), query = request.uri.queryParameters
+            guard let at = query["at"].flatMap({ Int64($0) }), let of = query["of"].flatMap({ Int64($0) }) else { throw HTTPError(.badRequest, message: "Which part of the song is this?") }
+            let version = query["v"].map(String.init) ?? "", temp = try await making.lending.expect(ticket, from: user, version, at: at, of: of)
+            try await Upload.save(request, to: temp, most: of - at, spare: Lending.limits.spare)
+            guard let whole = try await making.lending.add(temp, to: ticket, version, at: at, of: of) else { return took([]) }
+            do {
+                let done = try await making.took(whole, named: query["name"].map(String.init) ?? "", for: ticket, from: user)
+                await making.lending.clear(ticket)
+                return took(done)
+            } catch {
+                // Of no use, or nobody waits for it any more. Anything else, a full disk say, and it's tried again from the last piece on.
+                if let why = (error as? Refusal)?.reason, why != .full { await making.lending.clear(ticket) } else { await making.lending.joined(ticket) }
+                throw error
+            }
         }
         api.put("social/lend/:ticket/cover") { request, context -> HTTPResponse.Status in
             let user = try await who(request).user

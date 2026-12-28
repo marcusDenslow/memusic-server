@@ -412,6 +412,7 @@ public struct LendRequest: Codable, Sendable {
 
 /// One a song. A ticket: the server hasn't got it, and takes the file with `PUT /v1/social/lend/{ticket}?name=…`, its cover
 /// before it if there's none in the file (`PUT …/{ticket}/cover`). `DELETE …/{ticket}`: it isn't coming. nil: nothing to do.
+/// Servers with "parts" also take it in pieces (`LendParts`). What a file was good for is in the answer's `LendParts.done`.
 public struct LendAnswer: Codable, Sendable, Hashable {
     public var tickets: [String?]
     /// One a song: whether everyone who waits for it has another copy to play till then. (Servers that know `LendRequest.exact`.)
@@ -421,6 +422,27 @@ public struct LendAnswer: Codable, Sendable, Hashable {
         self.tickets = tickets
         self.spare = spare
     }
+}
+
+/// A song sent in pieces, in any order and by more than one connection: `PUT /v1/social/lend/{ticket}/parts?name=…&v=…&at=…&of=…`
+/// takes the bytes from `at` of a file of `of` bytes, and `GET …/{ticket}/parts?v=…` answers with what's there. `v` is up to the
+/// phone: another one is another file, and starts over. The piece that makes it whole delivers it. (Servers with "parts".)
+public struct LendParts: Codable, Sendable, Hashable {
+    public struct Part: Codable, Sendable, Hashable {
+        public var at: Int64
+        public var bytes: Int64
+
+        public init(at: Int64, bytes: Int64) { (self.at, self.bytes) = (at, bytes) }
+    }
+
+    public var have: [Part]
+
+    public init(have: [Part]) { self.have = have }
+
+    /// The header with every ticket a file was good for, its own first: the same song for somebody else needn't be sent again.
+    public static let done = "Memusic-Done"
+    /// A piece is at least this big, but for the last one.
+    public static let least: Int64 = 1 << 20
 }
 
 // MARK: - Mixtapes

@@ -384,12 +384,15 @@ struct Making: Sendable {
         return LendAnswer(tickets: all.map { $0?.ticket }, spare: all.map { $0?.spare ?? false })
     }
 
-    /// A file came: whoever it's for can play it.
-    func took(_ file: URL, named name: String, for ticket: String, from user: String) async throws {
+    /// A file came: whoever it's for can play it. Answers with the tickets it was good for.
+    func took(_ file: URL, named name: String, for ticket: String, from user: String) async throws -> [String] {
         let done = try await lending.take(file, named: name, for: ticket, from: user)
-        await air.heard(more: done.to)
-        // Of an album, once it's all there: not for every song.
-        if done.parcel == nil || done.coming == 0 { await air.ring(done.to) }
+        for one in done {
+            await air.heard(more: one.to)
+            // Of an album, once it's all there: not for every song.
+            if one.parcel == nil || one.coming == 0 { await air.ring(one.to) }
+        }
+        return done.map(\.ticket)
     }
 }
 
