@@ -34,6 +34,8 @@ public actor Importer {
     private var records: [Record]
     private var running = false
     private var lastTurn: [String: Date] = [:]
+    /// Since when nobody could be asked (`NobodyLooked`).
+    private var unanswered: Date?
 
     public init(config: ServerConfig, auth: Auth, searches: Searches, pipeline: Pipeline) {
         self.auth = auth
@@ -161,7 +163,21 @@ public actor Importer {
                 let track = r.tracks[n]
                 setSong(r.status.id, n, "searching")
                 let who = await auth.requester(user, background: true)
-                let found = await Requester.$current.withValue(who) { await finder.match(track, quality: r.quality, own: r.own == true, lower: r.lower) }
+                let found: SongFinder.Found?
+                do {
+                    found = try await Requester.$current.withValue(who) { try await finder.match(track, quality: r.quality, own: r.own == true, lower: r.lower) }
+                    unanswered = nil
+                } catch {
+                    // Not "not found": nobody could be asked. The same song again in a while, for half a day at most.
+                    let since = unanswered ?? .now
+                    unanswered = since
+                    if Date.now.timeIntervalSince(since) < 43200 {
+                        setSong(r.status.id, n, "waiting")
+                        try? await Task.sleep(for: .seconds(60))
+                        continue
+                    }
+                    found = nil
+                }
                 // Removed while its song was being looked for: drop what was found.
                 guard records.contains(where: { $0.status.id == r.status.id }) else { continue }
                 var requested: Job?
@@ -316,6 +332,7 @@ public actor Importer {
         records += taken.filter { !have.contains($0.status.id) }
         records.sort { ($0.created ?? 0) < ($1.created ?? 0) }
         store.save(records)
+        work() // one that wasn't finished goes on
     }
 
     /// "Artist A, Artist B" → "Artist A".

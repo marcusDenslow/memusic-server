@@ -28,6 +28,13 @@ public enum MemusicServer {
         await auth.whenRemoved { name in
             await social.forget(name)
             await pipeline.space.forget(name)
+            // What they asked for stops too: nobody's left to get it.
+            for one in await importer.list(for: name) {
+                _ = await importer.remove(one.id, for: name)
+                _ = await pipeline.removeImport(one.id, for: name)
+            }
+            for one in await upgrader.list(for: name) { _ = await upgrader.remove(one.key, for: name) }
+            for job in await pipeline.jobs(for: name) { _ = await pipeline.cancel(job.id, for: name) }
         }
         await pipeline.whenReady { await social.getting($0) }
         let making = Making(config: config, social: social, catalog: catalog, settling: AirState.heartbeat * 2)
@@ -562,13 +569,7 @@ public enum MemusicServer {
                 throw HTTPError(.badRequest, message: "This server is yours, so there's nobody to leave it to. Unpair this iPhone instead.")
             }
             let name = caller.user
-            guard try await auth.leave(name) else { return .notFound }
-            for one in await importer.list(for: name) {
-                _ = await importer.remove(one.id, for: name)
-                _ = await pipeline.removeImport(one.id, for: name)
-            }
-            for one in await upgrader.list(for: name) { _ = await upgrader.remove(one.key, for: name) }
-            for job in await pipeline.jobs(for: name) { _ = await pipeline.cancel(job.id, for: name) }
+            guard try await auth.leave(name) else { return .notFound } // their requests go with them (`whenRemoved`)
             await backups.forget(name)
             log("\(name) left, and what was kept about them is deleted")
             return .noContent

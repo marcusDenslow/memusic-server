@@ -497,7 +497,7 @@ extension SpaceDesk {
         let note = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { String($0.prefix(SpaceRequest.longest)) }
         if let note, Words.areFoul(note) { throw Refusal(.unusable, "Write that another way.") }
         let wish = await space.wish(user, note: note)
-        await notifier.wantsToStay(wish.user, called: await auth.called[user], note: note)
+        await notifier.wantsToStay(wish.user, called: await auth.called[user])
         return await stay(user)
     }
 

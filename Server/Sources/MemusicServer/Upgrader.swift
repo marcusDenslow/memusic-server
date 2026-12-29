@@ -26,6 +26,8 @@ public actor Upgrader {
     private var records: [Record]
     private var running = false
     private var lastTurn: [String: Date] = [:]
+    /// Since when nobody could be asked (`NobodyLooked`).
+    private var unanswered: Date?
 
     public init(config: ServerConfig, auth: Auth, searches: Searches, pipeline: Pipeline) {
         self.auth = auth
@@ -83,7 +85,21 @@ public actor Upgrader {
                 lastTurn[r.user] = .now
                 set(r.status.key, user: r.user) { $0.state = "searching" }
                 let who = await auth.requester(r.user, background: true)
-                let found = await Requester.$current.withValue(who) { await self.match(r.wanted, quality: r.quality, own: r.own == true) }
+                let found: (offer: Offer, alternates: [Offer])?
+                do {
+                    found = try await Requester.$current.withValue(who) { try await self.match(r.wanted, quality: r.quality, own: r.own == true) }
+                    unanswered = nil
+                } catch {
+                    // Nobody could be asked, which isn't "not found": again in a while, for half a day at most.
+                    let since = unanswered ?? .now
+                    unanswered = since
+                    if Date.now.timeIntervalSince(since) < 43200 {
+                        set(r.status.key, user: r.user) { $0.state = "waiting" }
+                        try? await Task.sleep(for: .seconds(60))
+                        continue
+                    }
+                    found = nil
+                }
                 // Forgotten while it was being looked for: drop what was found.
                 guard records.contains(where: { $0.status.key == r.status.key && $0.user == r.user }) else { continue }
                 if let found {
@@ -107,9 +123,10 @@ public actor Upgrader {
     }
 
     private func nextTurn() async -> Int? {
-        let open = records.indices.filter { records[$0].status.state == "waiting" }
-        guard !open.isEmpty else { return nil }
+        guard records.contains(where: { $0.status.state == "waiting" }) else { return nil }
         let priority = await auth.priorities()
+        // Only now: one may have been removed during that wait, and the indexes move.
+        let open = records.indices.filter { records[$0].status.state == "waiting" }
         return open.min { a, b in
             let ua = records[a].user, ub = records[b].user
             let ra = Requester(user: ua, priority: priority[ua] ?? Int.min / 2, background: true)
@@ -123,10 +140,10 @@ public actor Upgrader {
 
     /// "artist album" first, then the album's name alone (a source may find nothing under some artists' names), where the artist then has
     /// to show in the result itself.
-    private func match(_ album: UpgradeWanted, quality: ImportQuality, own: Bool) async -> (offer: Offer, alternates: [Offer])? {
+    private func match(_ album: UpgradeWanted, quality: ImportQuality, own: Bool) async throws -> (offer: Offer, alternates: [Offer])? {
         if let seconds = album.seconds {
             let song = ImportTrack(title: album.title, artist: album.artist ?? "", album: nil, seconds: seconds, isrc: nil)
-            return await SongFinder(searches: searches, auth: auth).match(song, quality: quality, own: own, lower: false).map { ($0.offer, $0.alternates) }
+            return try await SongFinder(searches: searches, auth: auth).match(song, quality: quality, own: own, lower: false).map { ($0.offer, $0.alternates) }
         }
         let title = Self.bareAlbum(album.title)
         guard !comparable(title).isEmpty else { return nil }
@@ -135,12 +152,13 @@ public actor Upgrader {
         for query in queries.map(Importer.searchable) where !query.isEmpty {
             if let who = Requester.current { await auth.count(who.user, .search) }
             var results = await searches.start(query)
-            let deadline = Date().addingTimeInterval(45)
+            let deadline = Date().addingTimeInterval(240) // as in SongFinder
             while !results.done, Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(800))
                 results = await searches.results(results.id) ?? results
             }
             let fits = results.candidates.enumerated().filter { Self.fits($0.element, album) && !(own && searches.isOwners($0.element)) }
+            if fits.isEmpty, await searches.nobodyLooked(results.id) { throw NobodyLooked() }
             guard let best = fits.min(by: {
                 Importer.rank($0.element, quality) * 1000 + $0.offset < Importer.rank($1.element, quality) * 1000 + $1.offset
             }) else { continue }

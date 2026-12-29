@@ -177,6 +177,8 @@ public actor LibrarySource: Source {
         _ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void
     ) async throws {
         let payload = try offer.decode(Payload.self)
+        // Right after a restart the folder hasn't been looked through yet.
+        await ensureIndex()
         guard let album = albums.first(where: { $0.folder == payload.folder }) else {
             throw FetchFailure("It's no longer in the library folder")
         }

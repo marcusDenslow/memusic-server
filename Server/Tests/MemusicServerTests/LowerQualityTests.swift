@@ -168,17 +168,17 @@ import AVFoundation
         let config = ServerConfig.fromEnvironment(["MEMUSIC_DATA": root.path])
         try config.prepare()
         let auth = try Auth(config: config), song = ImportTrack(title: "Song", artist: "Band", album: nil, seconds: 3, isrc: nil)
-        func find(_ offers: [Offer], lower: Bool?) async -> SongFinder.Found? {
-            await SongFinder(searches: Searches(sources: [Copies(offers)]), auth: auth).match(song, quality: .efficient, own: false, lower: lower)
+        func find(_ offers: [Offer], lower: Bool?) async throws -> SongFinder.Found? {
+            try await SongFinder(searches: Searches(sources: [Copies(offers)]), auth: auth).match(song, quality: .efficient, own: false, lower: lower)
         }
         let flac = try Self.offer("flac", nil), good = try Self.offer("320", nil, kbps: 320), poor = try Self.offer("128", nil, kbps: 128)
-        #expect(await find([good, poor], lower: false) == nil)
-        let taken = await find([good, poor], lower: true)
+        #expect(try await find([good, poor], lower: false) == nil)
+        let taken = try await find([good, poor], lower: true)
         #expect(taken?.offer.candidate.id == "320" && taken?.alternates.isEmpty == true)
-        #expect(await find([poor], lower: true) == nil)
+        #expect(try await find([poor], lower: true) == nil)
         // Apps from before the switch: whatever there is, as it was.
-        #expect(await find([poor], lower: nil)?.offer.candidate.id == "128")
-        for lower in [nil, false, true] { #expect(await find([good, flac], lower: lower)?.offer.candidate.id == "flac") }
+        #expect(try await find([poor], lower: nil)?.offer.candidate.id == "128")
+        for lower in [nil, false, true] { #expect(try await find([good, flac], lower: lower)?.offer.candidate.id == "flac") }
     }
 }
 

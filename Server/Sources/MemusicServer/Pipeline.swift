@@ -82,6 +82,10 @@ public actor Pipeline {
     private var loop: Task<Void, Never>?
     /// When each user's last fetch started, so users of the same priority take turns.
     private var lastStart: [String: Date] = [:]
+    /// Requests whose source can't be reached: since when, and when to ask again.
+    private var away: [String: (since: Date, next: Date)] = [:]
+    /// Copies of cancelled requests that their source is still letting go of.
+    private var lettingGo: Set<Copy> = []
     /// Told whenever something is filed into the library or a user's folder (the catalogue looks again).
     private var onFiled: (@Sendable () async -> Void)?
     /// Asked when a request is ready: who else wants it.
@@ -122,6 +126,8 @@ public actor Pipeline {
         /// No byte after this long: the next copy gets a go. Nearly every copy that comes at all has started by then. The
         /// last one left waits for as long as its source lets it.
         var patience: TimeInterval = 150
+        /// A source that can't be reached is asked again this often.
+        var away: TimeInterval = 30
         /// Speed is measured over stretches this long.
         var window: TimeInterval = 90
         /// Bytes a second. Under this it crawls, and gives way too, unless it's halfway or nearly in.
@@ -279,14 +285,21 @@ public actor Pipeline {
         fetches[id]?.cancel()
         fetches[id] = nil
         streamQueue[id] = nil
-        if r.job.state == .downloading || r.job.state == .queued { await sources[r.offer.candidate.source]?.cancel(r.offer) }
+        // Off the list before anything is waited for: the loop would start one that was still queued.
+        records.removeAll { $0.job.id == id }
+        busy.remove(id)
+        away[id] = nil
+        save()
+        if r.job.state == .downloading {
+            // Nobody else's request for this same copy starts until the source has let go of it.
+            lettingGo.insert(Copy(r.offer))
+            await sources[r.offer.candidate.source]?.cancel(r.offer)
+            lettingGo.remove(Copy(r.offer))
+        }
         // A play-now request that finished is filed already; one still on its way takes its tracks with it.
         if r.job.stream == true, r.job.state != .delivered { await shelf.forget(folder(id)) }
         try? FileManager.default.removeItem(at: folder(id))
         try? FileManager.default.removeItem(at: asideFolder(id))
-        records.removeAll { $0.job.id == id }
-        busy.remove(id)
-        save()
         log("job \(id): cancelled")
         return true
     }
@@ -471,7 +484,7 @@ public actor Pipeline {
         if !owners {
             for file in Self.audioFiles(in: source) { try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path) }
         }
-        Self.move(source, into: target)
+        Self.move(source, into: target, keepOthers: item.kind != .album)
         records[i].job.state = .delivered
         records[i].item = nil
         records[i].finished = Date().timeIntervalSince1970
@@ -514,7 +527,7 @@ public actor Pipeline {
     private static func move(_ source: URL, into target: URL, keepOthers: Bool = false) -> [String: String] {
         let fm = FileManager.default
         try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-        var moved: [String: String] = [:]
+        var moved: [String: String] = [:], stuck = false
         for file in (try? fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)) ?? [] {
             var dest = target.appending(path: file.lastPathComponent)
             if keepOthers, fm.fileExists(atPath: dest.path), size(of: dest) != size(of: file) {
@@ -526,9 +539,10 @@ public actor Pipeline {
                 } while fm.fileExists(atPath: dest.path) && size(of: dest) != size(of: file)
             }
             try? fm.removeItem(at: dest)
-            if (try? fm.moveItem(at: file, to: dest)) != nil { moved[file.path] = dest.path }
+            if (try? fm.moveItem(at: file, to: dest)) != nil { moved[file.path] = dest.path } else { stuck = true }
         }
-        try? fm.removeItem(at: source)
+        // One that couldn't go (the disk is full, say) stays where it is: it may be the only copy.
+        if stuck { log("couldn't move everything in \(source.lastPathComponent) to \(target.path), so it stays there") } else { try? fm.removeItem(at: source) }
         return moved
     }
 
@@ -619,11 +633,18 @@ public actor Pipeline {
         return Date().timeIntervalSince(started) < pacing.settling
     }
 
+    /// One copy at one source, whoever asked for it.
+    private struct Copy: Hashable {
+        let source: String, id: String
+        init(_ offer: Offer) { (source, id) = (offer.candidate.source, offer.candidate.id) }
+    }
+
     /// Start what's waiting, in turn order, while there are slots.
     private func startWaiting(_ priority: [String: Int], _ room: Space.Room) {
         let top = priority.values.max() ?? 0
         struct Waiting { let id: String; let stream: Bool; let express: Bool; let who: Requester; let last: Date; let created: Double }
-        let waiting = records.filter { $0.job.state == .queued }.map { r -> Waiting in
+        let now = Date()
+        let waiting = records.filter { $0.job.state == .queued && (away[$0.job.id]?.next ?? now) <= now }.map { r -> Waiting in
             let user = r.job.user ?? ""
             let rank = priority[user] ?? Int.min / 2
             return Waiting(id: r.job.id, stream: r.job.stream == true, express: r.job.importID == nil && rank >= top,
@@ -635,15 +656,20 @@ public actor Pipeline {
             return Requester.before(a.who, a.last, b.who, b.last) ?? (a.created < b.created)
         }
         let fetching = records.filter { $0.job.state == .downloading && busy.contains($0.job.id) }
-        var streams = fetching.filter { $0.job.stream == true }.count
+        // Play-now requests that only wait in line somewhere don't keep the next person's from starting, up to a point.
+        let playing = fetching.filter { $0.job.stream == true }.count
+        var streams = max(fetching.filter { $0.job.stream == true && holdsPlace($0.job) }.count, playing - Self.aside)
         var running = fetching.filter { $0.job.stream != true && holdsPlace($0.job) }.count
-        let aside = fetching.count - streams - running
+        let aside = fetching.count - playing - running
+        // The same copy for two requests, one after the other: at the source it's one download, and only one of them would get it.
+        var under = lettingGo.union(records.filter { $0.job.state == .downloading }.map { Copy($0.offer) })
         // What's on its way has its room already.
         var free = records.reduce(room.free) { $1.job.state == .downloading ? $0 - Int64(Double($1.job.candidate.bytes) * (1 - min(max($1.job.progress ?? 0, 0), 1))) : $0 }
         var left = room.limit
         for (user, used) in room.used { left[user, default: 0] -= used + coming(for: user) }
         var ahead: [[String]: Int64] = [:]
         for w in waiting {
+            guard let copy = record(w.id).map({ Copy($0.offer) }), !under.contains(copy) else { continue }
             if w.stream {
                 guard streams < Self.streams else { continue }
                 streams += 1
@@ -663,6 +689,7 @@ public actor Pipeline {
                 ahead[pile] = before + bytes
                 left[w.who.user]? -= theirs
             }
+            under.insert(copy)
             launchFetch(w.id)
         }
     }
@@ -735,6 +762,7 @@ public actor Pipeline {
         busy.remove(id)
         fetches[id] = nil
         fetchStarted[id] = nil
+        away[id] = nil
         guard let i = index(id), records[i].job.state == .downloading else { return }
         records[i].job.state = .verifying
         records[i].job.progress = nil
@@ -1053,7 +1081,8 @@ public actor Pipeline {
             fetches[id]?.cancel()
             fetches[id] = nil
             fetchStarted[id] = nil
-            busy.remove(id)
+            // Busy until `next` has lined up another: letting go takes a while, and the loop would fetch this same copy again.
+            busy.insert(id)
             streamQueue[id] = nil
             if r.job.state == .downloading { await sources[r.offer.candidate.source]?.cancel(r.offer) }
             let user = r.job.user, auth = auth
@@ -1282,6 +1311,7 @@ public actor Pipeline {
             await shelf.forget(folder(id))
         }
         try? FileManager.default.removeItem(at: folder(id))
+        if !rejected, r.job.stream != true, await waitsForSource(id, r.offer) { return }
         guard let i = index(id) else { return }
         records[i].job.reason = reason
         records[i].job.progress = nil
@@ -1310,6 +1340,30 @@ public actor Pipeline {
             if job.stream != true { Task { await notifier.failed(job, reason: rejected ? reason : nil) } }
         }
         saveSoon()
+    }
+
+    /// The source is away for now (restarting, offline, signed out). That says nothing about this copy, and the others there would fail
+    /// the same way within seconds: the same one again in a while. After half a day it counts as failed.
+    private func waitsForSource(_ id: String, _ offer: Offer) async -> Bool {
+        guard let source = sources[offer.candidate.source], !(await source.status()).ready, let i = index(id) else {
+            away[id] = nil
+            return false
+        }
+        let since = away[id]?.since ?? Date()
+        guard Date().timeIntervalSince(since) < 43200 else { return false }
+        if away[id] == nil {
+            note(i, "queue", "\(source.name) can't be reached right now. It's asked again every \(Int(pacing.away)) s.")
+            log("job \(id): \(source.name) is away, so this waits for it")
+        }
+        away[id] = (since, Date().addingTimeInterval(pacing.away))
+        records[i].job.progress = nil
+        records[i].job.place = nil
+        records[i].job.speed = nil
+        records[i].job.eta = nil
+        records[i].job.files = nil
+        records[i].job.state = .queued
+        saveSoon()
+        return true
     }
 
     /// Lines up another copy.

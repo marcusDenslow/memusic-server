@@ -2,6 +2,9 @@ import Foundation
 import MeMusicCore
 import MemusicPluginKit
 
+/// Every source of new music was away, so this says nothing about whether the song exists.
+struct NobodyLooked: Error {}
+
 /// One song, looked for in every source: for a playlist import, and for the upgrade of a song that isn't in an album.
 struct SongFinder {
     typealias Found = (offer: Offer, alternates: [Offer], lower: [Offer])
@@ -15,7 +18,7 @@ struct SongFinder {
     ///
     /// `lower` is the request's (`ImportRequest.lower`). true: something good that isn't lossless will do, once all three
     /// searches have come back without anything lossless.
-    func match(_ track: ImportTrack, quality: ImportQuality, own: Bool, lower: Bool?) async -> Found? {
+    func match(_ track: ImportTrack, quality: ImportQuality, own: Bool, lower: Bool?) async throws -> Found? {
         let title = Importer.bareTitle(track.title), artist = Importer.mainArtist(track.artist)
         let wanted = comparable(title), who = comparable(artist)
         guard !wanted.isEmpty else { return nil }
@@ -23,7 +26,7 @@ struct SongFinder {
         if let album = track.album, comparable(album) != wanted { queries.append("\(title) \(album)") }
         var lossy: Found?
         for (n, query) in queries.map(Importer.searchable).enumerated() where !query.isEmpty {
-            guard let found = await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality, own: own,
+            guard let found = try await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality, own: own,
                                             lower: lower) else { continue }
             if lower == nil || found.offer.candidate.tier == 0 { return found }
             lossy = lossy ?? found
@@ -32,10 +35,11 @@ struct SongFinder {
     }
 
     private func attempt(_ query: String, wanted: String, artist: String?, track: ImportTrack,
-                         quality: ImportQuality, own: Bool, lower: Bool?) async -> Found? {
+                         quality: ImportQuality, own: Bool, lower: Bool?) async throws -> Found? {
         if let who = Requester.current { await auth.count(who.user, .search) }
         var results = await searches.start(query)
-        let deadline = Date().addingTimeInterval(40)
+        // Long, as searches for playlists wait their turn at the source. It ends its own.
+        let deadline = Date().addingTimeInterval(240)
         while !results.done, Date() < deadline {
             try? await Task.sleep(for: .milliseconds(800))
             results = await searches.results(results.id) ?? results
@@ -49,6 +53,7 @@ struct SongFinder {
             if let artist, !artist.isEmpty, !comparable((c.artist ?? "") + (c.context ?? "") + c.title).contains(artist) { return false }
             return true
         }
+        if fits.isEmpty, await searches.nobodyLooked(results.id) { throw NobodyLooked() }
         // Quality preset first, then the server's own ranking (the order results came in).
         guard let best = fits.min(by: { Importer.rank($0.element, quality) * 1000 + $0.offset < Importer.rank($1.element, quality) * 1000 + $1.offset })
         else { return nil }

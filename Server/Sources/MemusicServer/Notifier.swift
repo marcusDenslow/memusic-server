@@ -68,9 +68,9 @@ public actor Notifier {
                    tags: ["floppy_disk"])
     }
 
-    /// A friend would like their music to stay on the server.
-    func wantsToStay(_ user: String, called: String?, note: String?) async {
-        await send(to: nil, title: "\(called ?? user) asks to keep music on the server", message: note ?? "Answer in Homespun: Settings, Servers, Manage.", tags: ["floppy_disk"])
+    /// A friend would like their music to stay on the server. What they wrote isn't sent (as in `wantsSpace`).
+    func wantsToStay(_ user: String, called: String?) async {
+        await send(to: nil, title: "\(called ?? user) asks to keep music on the server", message: "Answer in Homespun: Settings, Servers, Manage.", tags: ["floppy_disk"])
     }
 
     func stayAnswered(_ user: String, _ yes: Bool) async {

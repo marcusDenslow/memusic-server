@@ -12,6 +12,8 @@ public actor Searches {
         var pending: Set<String>
         var results: [String: SourceResults] = [:] // by source id
         var errors: [String] = []
+        /// The sources that couldn't look, by id.
+        var failed: Set<String> = []
     }
 
     private var sessions: [String: Session] = [:]
@@ -41,6 +43,13 @@ public actor Searches {
     }
 
     public func results(_ id: String) -> SearchResults? { sessions[id].map(results) }
+
+    /// Nobody who could have new music was there to ask: what wasn't found may well exist. Not so when at least one of them looked.
+    func nobodyLooked(_ id: String) -> Bool {
+        let finders = sources.filter(\.archivesDeliveries)
+        guard let failed = sessions[id]?.failed, !finders.isEmpty else { return false }
+        return finders.allSatisfy { failed.contains($0.id) }
+    }
 
     /// The offer behind a candidate id, and what to fall back on: other copies from the same source first, then
     /// matching results from the other sources. `own`: nothing out of the owner's folder, for someone who only keeps what
@@ -76,6 +85,7 @@ public actor Searches {
             }
         } catch {
             sessions[id]?.errors.append("\(source.name): \(error.localizedDescription)")
+            sessions[id]?.failed.insert(source.id)
             log("search “\(query)” in \(source.name) failed: \(error.localizedDescription)")
         }
         sessions[id]?.pending.remove(source.id)

@@ -5,7 +5,20 @@ import FoundationNetworking // URLSession on Linux
 
 /// Front covers from MusicBrainz's Cover Art Archive: free, no key, community-scanned.
 public enum CoverFetcher {
-    private static let agent = "meMusicHelper/1.0 (personal library tool)"
+    /// MusicBrainz wants to know who's asking, and where to reach them.
+    private static let agent = "HomespunServer/0.6 (https://github.com/marcusDenslow/memusic-server)"
+
+    /// At most one request a second to MusicBrainz, whoever asks here: its rule for everyone.
+    private actor Pace {
+        private var next = Date.distantPast
+        func turn() async {
+            let mine = max(next, .now)
+            next = mine.addingTimeInterval(1.1)
+            try? await Task.sleep(for: .seconds(max(0, mine.timeIntervalSinceNow)))
+        }
+    }
+
+    private static let pace = Pace()
 
     /// Finds the album's release group and saves its front cover as cover.jpg. Returns whether it found one, or nil
     /// when MusicBrainz couldn't be asked (busy, offline) so the caller can try again later.
@@ -40,6 +53,7 @@ public enum CoverFetcher {
         req.setValue(agent, forHTTPHeaderField: "User-Agent")
         for attempt in 0 ..< 4 {
             if attempt > 0 { try? await Task.sleep(for: .seconds(1.5 * Double(attempt))) }
+            if url.host() == "musicbrainz.org" { await pace.turn() }
             guard let (data, response) = try? await URLSession.shared.answer(to: req) else { continue }
             switch (response as? HTTPURLResponse)?.statusCode {
             case 200: return data
