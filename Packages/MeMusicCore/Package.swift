@@ -6,7 +6,7 @@ import PackageDescription
 
 let package = Package(
     name: "MeMusicCore",
-    platforms: [.macOS(.v14), .iOS(.v18)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "MeMusicCore", targets: ["MeMusicCore"]),
     ],
