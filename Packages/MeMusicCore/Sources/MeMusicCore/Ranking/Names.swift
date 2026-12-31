@@ -59,16 +59,33 @@ public enum Names {
     /// A plain "&" or "," isn't cut by itself, as it may be part of the name (Simon & Garfunkel; Tyler, The Creator):
     /// only when what's before it is the album's artist.
     public static func lead(_ artist: String, albumArtist: String? = nil) -> String {
-        let cut = artist.replacing(#/\s*[\(\[]?\s*\b(?:feat\.?|ft\.?|featuring)\s.*$/#.ignoresCase(), with: "")
+        // Asked of every song in the library at once, and nearly all of them have no guests: a regex is only made for one that may.
+        let cut = (mayHaveGuests(artist)
+            ? artist.replacing(#/\s*[\(\[]?\s*\b(?:feat\.?|ft\.?|featuring)\s.*$/#.ignoresCase(), with: "") : artist)
             .trimmingCharacters(in: .whitespaces)
         let name = cut.isEmpty ? artist : cut
-        if let album = albumArtist?.trimmingCharacters(in: .whitespaces), !album.isEmpty,
+        if let album = albumArtist?.trimmingCharacters(in: .whitespaces), !album.isEmpty, name != album,
            let start = name.range(of: album, options: [.anchored, .caseInsensitive, .diacriticInsensitive]),
            name[start.upperBound...].prefixMatch(of: #/\s*[,;\/&]|\s+(?:x|and|with|vs\.?)\s/#.ignoresCase()) != nil {
             return String(name[start])
         }
         return name
     }
+
+    /// Whether a word in it begins with "ft" or "feat". Says yes when in doubt.
+    static func mayHaveGuests(_ artist: String) -> Bool {
+        var before: UInt8 = 0x20, last: UInt8 = 0
+        for byte in artist.utf8 {
+            let lower = byte | 0x20
+            // "f" at the start of a word (or after a letter that isn't plain ASCII), then "t" or "e".
+            if last == 0x66, lower == 0x74 || lower == 0x65, !isPlain(before) { return true }
+            before = last == 0 ? 0x20 : last
+            last = lower
+        }
+        return false
+    }
+
+    private static func isPlain(_ byte: UInt8) -> Bool { (0x61 ... 0x7A).contains(byte) || (0x30 ... 0x39).contains(byte) }
 
     /// An album by many: "Various Artists" and the other ways of writing it. Nobody's name.
     public static func isVarious(_ artist: String) -> Bool {

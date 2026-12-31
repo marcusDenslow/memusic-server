@@ -31,6 +31,11 @@ func folderNames(raw: String, artist: String?, album: String, year: String?) {
     ("Tyler, The Creator", nil, "Tyler, The Creator"),
     ("Little Feat", nil, "Little Feat"),
     ("Defeater", nil, "Defeater"),
+    ("Daft Punk", nil, "Daft Punk"),
+    ("Daft Punk FT. Halden", nil, "Daft Punk"),
+    ("Mira Vale[feat Halden]", nil, "Mira Vale"),
+    ("Mira Vale/ft Halden", nil, "Mira Vale/"),
+    (" Mira Vale ", nil, "Mira Vale"),
     // The album says who it is.
     ("Mira Vale, Halden", "Mira Vale", "Mira Vale"),
     ("Mira Vale & Halden", "Mira Vale", "Mira Vale"),
