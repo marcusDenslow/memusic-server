@@ -111,17 +111,19 @@ echo "  2  Cloudflare Tunnel: no ports to open. Needs a free Cloudflare account 
 echo "  3  My own domain, with HTTPS done for me (Caddy). Needs ports 80 and 443 forwarded to this machine"
 echo "  4  Tailscale Funnel: a public https://….ts.net address. Needs Tailscale (not Headscale) on this machine"
 echo "  5  My own reverse proxy (nginx…): Server/README.md has the config"
+echo "Each one step by step: https://memusic.pages.dev/setup#outside  (4 is the easiest; not now? pick 1, and run this again later)"
 was="$(get MEMUSIC_PUBLIC)"
 exposure="$(ask MEMUSIC_PUBLIC "Pick one" "${was:-1}")"
 public_url="" tunnel_token="" domain=""
 case "$exposure" in
 2)
 	echo
-	echo "In Cloudflare: Zero Trust → Networks → Tunnels → Create a tunnel (Cloudflared), copy its token. Then add a"
-	echo "public hostname (e.g. music.example.com) with the service  http://memusic:8484"
+	echo "In Cloudflare: Networking → Tunnels → Create Tunnel. Don't run the command it shows: copy only the token in it"
+	echo "(it starts with eyJ). Once this server is up, open the tunnel there → Add route → Published application, with your"
+	echo "hostname (e.g. music.example.com) and the service URL  http://memusic:8484"
 	tunnel_token="$(ask CLOUDFLARE_TUNNEL_TOKEN "Tunnel token" "" secret)"
 	[ -n "$tunnel_token" ] || { echo "The token is needed."; exit 1; }
-	domain="$(ask MEMUSIC_DOMAIN "The public hostname you added (e.g. music.example.com)" "")"
+	domain="$(ask MEMUSIC_DOMAIN "The public hostname you want (e.g. music.example.com)" "")"
 	public_url="https://${domain#https://}"
 	compose_files="$compose_files:tunnel.yml"
 	;;
@@ -137,8 +139,8 @@ case "$exposure" in
 	;;
 4)
 	echo
-	echo "On this machine (not in Docker):  tailscale funnel --bg 8484"
-	echo "It prints the address, like https://box.tail1234.ts.net"
+	echo "On this machine (not in Docker):  sudo tailscale funnel --bg 8484     (on a Mac without sudo)"
+	echo "The first time it gives a link where you allow Funnel. Then it prints the address, like https://box.tail1234.ts.net"
 	public_url="$(ask MEMUSIC_PUBLIC_URL "That address" "")"
 	;;
 5)

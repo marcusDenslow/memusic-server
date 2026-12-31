@@ -261,6 +261,12 @@ public actor Importer {
             .split(separator: " ").joined(separator: " ")
     }
 
+    /// The searches worth making, as a file-name search takes them. Not one of nothing but single letters ("2.P.I.G." → "2 P I G"):
+    /// it matches everything or is refused, and a refusal looks like a source that's away.
+    static func searches(_ queries: [String]) -> [String] {
+        queries.map(searchable).filter { $0.split(separator: " ").contains { $0.count > 1 } }
+    }
+
     /// Searches the songs nobody had again (after a pause, a source can answer differently).
     /// `own`: as for a new one. What was allowed when it was made may not be any more.
     func retry(_ id: String, for viewer: String?, own: Bool = false) -> ImportStatus? {

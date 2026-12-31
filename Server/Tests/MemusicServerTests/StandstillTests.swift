@@ -122,4 +122,39 @@ import Testing
         await source.comeBack()
         #expect(try await finder.match(song, quality: .efficient, own: false, lower: nil) == nil)
     }
+
+    /// Finds nothing, and refuses a search without one word longer than a letter.
+    actor Picky: Source {
+        nonisolated let id = "picky"
+        nonisolated let name = "Picky"
+        nonisolated let archivesDeliveries = true
+        private(set) var asked: [String] = []
+
+        func status() async -> SourceStatus { SourceStatus(id: id, name: name, ready: true) }
+        private func ask(_ query: String) throws {
+            asked.append(query)
+            guard query.split(separator: " ").contains(where: { $0.count > 1 }) else { throw FetchFailure("refused") }
+        }
+        nonisolated func search(_ query: String) -> AsyncThrowingStream<SourceResults, Error> {
+            AsyncThrowingStream { out in
+                Task {
+                    do { try await self.ask(query); out.finish() } catch { out.finish(throwing: error) }
+                }
+            }
+        }
+        func alternatives(to offer: Offer) async -> [Offer] { [] }
+        func cancel(_ offer: Offer) async {}
+        func fetch(_ offer: Offer, into directory: URL, report: @escaping @Sendable (FetchEvent) async -> Void) async throws { throw FetchFailure("no") }
+    }
+
+    /// One song called "2.P.I.G." kept a whole playlist waiting: its title alone was refused, which looked like nobody being there.
+    @Test func aTitleOfSingleLettersIsNotFoundAndDoesntHoldUpTheRest() async throws {
+        let (root, config) = try room()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = Picky(), finder = SongFinder(searches: Searches(sources: [source]), auth: try Auth(config: config))
+        let song = ImportTrack(title: "2.P.I.G.", artist: "Larry June, The Alchemist", album: "Spiral Staircases", seconds: 222, isrc: nil)
+        #expect(try await finder.match(song, quality: .efficient, own: false, lower: nil) == nil)
+        #expect(await source.asked == ["Larry June 2 P I G", "2 P I G Spiral Staircases"])
+        #expect(Importer.searches(["X", "2.P.I.G.", "", "A Song"]) == ["A Song"])
+    }
 }

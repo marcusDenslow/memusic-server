@@ -149,7 +149,7 @@ public actor Upgrader {
         guard !comparable(title).isEmpty else { return nil }
         var queries = [title]
         if let artist = album.artist, !artist.isEmpty { queries.insert("\(Importer.mainArtist(artist)) \(title)", at: 0) }
-        for query in queries.map(Importer.searchable) where !query.isEmpty {
+        for query in Importer.searches(queries) {
             if let who = Requester.current { await auth.count(who.user, .search) }
             var results = await searches.start(query)
             let deadline = Date().addingTimeInterval(240) // as in SongFinder

@@ -25,8 +25,9 @@ struct SongFinder {
         var queries = ["\(artist) \(title)", title]
         if let album = track.album, comparable(album) != wanted { queries.append("\(title) \(album)") }
         var lossy: Found?
-        for (n, query) in queries.map(Importer.searchable).enumerated() where !query.isEmpty {
-            guard let found = try await attempt(query, wanted: wanted, artist: n == 0 ? nil : who, track: track, quality: quality, own: own,
+        let first = Importer.searchable(queries[0])
+        for query in Importer.searches(queries) {
+            guard let found = try await attempt(query, wanted: wanted, artist: query == first ? nil : who, track: track, quality: quality, own: own,
                                             lower: lower) else { continue }
             if lower == nil || found.offer.candidate.tier == 0 { return found }
             lossy = lossy ?? found

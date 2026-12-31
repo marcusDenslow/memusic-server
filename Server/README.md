@@ -216,14 +216,18 @@ open meMusic. A plain `memusic pair` makes the 6-digit, 10-minute kind for typin
 `MEMUSIC_SITE_URL` set (the meMusic website), the link goes through its join page, which opens meMusic straight away
 or sends someone without it to the App Store; otherwise it's this server's own `/invite` page.
 
-Someone not on your Tailscale needs a public https address. `./setup.sh` asks how, and sets everything up:
+Someone not on your Tailscale needs a public https address. `./setup.sh` asks how, and sets everything up.
+Each way step by step: [memusic.pages.dev/setup](https://memusic.pages.dev/setup#outside). Tailscale Funnel is the easiest.
 
 | Choice | What you need | What runs |
 |---|---|---|
 | Cloudflare Tunnel | a free Cloudflare account and a domain on it; no ports opened | `cloudflared` (tunnel.yml) |
 | Your own domain | DNS pointing here, ports 80 and 443 forwarded | Caddy, which gets and renews the certificate (https.yml) |
-| Tailscale Funnel | Tailscale (not Headscale) on this machine: `tailscale funnel --bg 8484` | nothing extra |
+| Tailscale Funnel | Tailscale (not Headscale) on this machine: `sudo tailscale funnel --bg 8484` (on a Mac without `sudo`) | nothing extra |
 | Your own reverse proxy | below | nothing extra |
+
+Cloudflare's free plan is made for websites: its [terms](https://www.cloudflare.com/service-specific-terms-application-services/)
+let it limit an address that sends a lot of audio.
 
 Don't use a temporary Cloudflare address (`cloudflared tunnel --url …`, ending in `trycloudflare.com`) for more than
 trying it out: it changes whenever that tunnel restarts, and can stop by itself. Invites you've sent and phones that
